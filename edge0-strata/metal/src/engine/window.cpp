@@ -52,6 +52,8 @@ namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }  
 
 namespace strata::metal_engine {
 
+extern std::string g_mtp_path;   // the draft layer's GGUF (mtp_load, below): known before the window starts
+
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
 // changes the threadgroup memory a core can hold at once).  Measured by metal/tests/gdn_chunk_bench:
@@ -106,7 +108,7 @@ struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct LatentRoutedArgs {
     uint32_t n_tok, groups, hidden, latent, ff, topk, plan_token_entry;
-    uint32_t u_row, gu_row, down_row, up_off, down_off, expert_bytes;
+    uint32_t u_row, gu_row, down_row, up_off, down_off, expert_bytes, tail_off;
 };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
@@ -148,12 +150,26 @@ struct PromptBufs {
     int C = 0, maxrows = 0;
     uint32_t expert_tm = 16;
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0;
+    mtl::Context::RunTiming command_timing;
+    double ple_read_ms = 0, dispatch_plan_ms = 0;
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr;
-    mtl::Buffer lat_w, lat_proj, lat_pooled, lat_gu16;
+    mtl::Buffer lat_w, lat_proj, lat_pooled, lat_gu16, lat_gmask, lat_gtok, lat_gpos, lat_gcnt, lat_gind, lat_xc;
+    // every buffer of the chunk, for pc_idle
+    template <class F> void each(F f) {
+        for (mtl::Buffer* x : {&R, &bo, &inj[0], &inj[1], &xn, &xnh, &V, &loh, &mixed, &mixh, &qkv, &z, &al, &be,
+                               &yg, &ygh, &gqn, &gkn, &gvc, &ggb, &gkq, &go, &qfull, &kcur, &vcur, &iqr, &ikr, &qcur,
+                               &qcurh, &qidx, &scores, &qids, &part, &XQ, &xqh, &logits, &ids, &wts, &bcnt, &boff,
+                               &eoff, &tiles, &meta, &stok, &sw, &pos, &XS, &HS, &YE, &yr, &gsh, &ush, &hh, &ys,
+                               &sgv, &WD, &WU, &Wqkv, &Wz, &Wal, &Wbe, &Wout, &Wq, &Wk, &Wv, &Wiq, &Wik, &Wr, &Wsg,
+                               &Wshg, &Wshu, &Wshd, &yf, &Wcat, &pemb, &pembh, &pkey, &pval, &keyn, &qn, &gated,
+                               &normW, &Wpk, &Wpv, &mixr, &lat_w, &lat_proj, &lat_pooled, &lat_gu16,
+                               &lat_gmask, &lat_gtok, &lat_gpos, &lat_gcnt, &lat_gind, &lat_xc})
+            if (x->handle) f(*x);
+    }
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -171,6 +187,7 @@ public:
     bool commit(int n_keep, std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     bool copy_logits(int t, float* host) const;
+    const float* logits_ptr() const { return lm_.as<float>(); }
     int64_t vocab() const { return n_vocab_; }
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
@@ -180,6 +197,13 @@ public:
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
     bool checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err);
+    size_t kv_snapshot_bytes(int64_t upto, bool include_draft) const;
+    bool kv_snapshot_save(std::vector<strata::core::ConversationKv>& kv, int64_t upto, bool include_draft,
+                          int64_t unchanged, size_t* reused_bytes, std::string& err);
+    bool kv_snapshot_validate(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                              bool include_draft, std::string& err) const;
+    bool kv_snapshot_restore(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                             bool include_draft, std::string& err);
     void reset();   // a new sequence (session_zero): the running state zeroed
     // ---- batch slots (--batch N): each slot is another sequence's running state (GDN recurrence and conv history, the PLE
     // history, each QSA layer's K/V, indexer tail and pooled keys).  The live members always hold ONE sequence's state (the
@@ -200,6 +224,7 @@ public:
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    bool mtp_prefill_batched(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t src_skip, std::string& err);
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
@@ -276,11 +301,14 @@ private:
     gguf::File f_;
     strata::core::LatentDense latent_dense_;
     strata::core::LatentA latent_experts_;
+    std::string latent_experts_path_;   // experts.bin (STRATA_LATENT_A): wrapped whole when resident, else the arena's source
     std::unique_ptr<mtl::Context> cx_;
     mtl::Buffer W_;
     bool latent_on_ = false;
     bool latent_grouped_u_ = false;
     bool latent_fast_verify_ = false;
+    bool latent_nv_ = false;    // NVFP4 experts: no column scale, a scalar tail per expert
+    int latent_du_type_ = 0;    // the D/U files' ggml type (Q4_0 or Q8_0)
     bool fast_verify(int ntok) const {
         return latent_fast_verify_ && win_head_ && !rows_ && ntok > 1;
     }
@@ -486,10 +514,13 @@ private:
     }
     Act XEn_, XHn_;
     PromptBufs pb_;
+    void pc_idle(bool idle);
+    bool pc_idle_ = false;   // the chunk buffers are lent to the OS (set_idle) until the next prompt
     mtl::Buffer mpemb_;                    // the drafter's prompt embedding rows (mtp_prefill, one command buffer)
     size_t mpemb_rows_ = 0;
     const mtl::Buffer* membp_ = nullptr;   // mtp_encode's embedding rows (nullptr: memb_)
     const mtl::Buffer* mpsrc_ = nullptr;   // the drafter's prompt rows (nullptr: R_)
+    int64_t mtp_prompt_end_ = 0;           // end cell of current prompt (for tail-only MTP prefill)
     bool coop_k4();
     // the vision path: the embedding row of an absolute position (an image row, or null), the M-RoPE table rows a
     // window reads copied into mrope_ (qsa_prep's buffer 20, function constant 24)
@@ -565,11 +596,49 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (!f_.open(shard1, err)) return false;
     cx_ = std::make_unique<mtl::Context>();
     if (!latent_init(err)) return false;
-    stream_ = !latent_on_ && ExpertStream::wanted(f_, *cx_);
+    if (latent_on_) {
+        // the latent layout keeps the skeleton GGUF, experts.bin, the D/U file and the draft GGUF resident; when they do not
+        // fit (arena_budget.h: latent_resident_fits) the experts stream from the SSD into the arena instead
+        double skeleton = 0;
+        for (const auto& kv : f_.tensors)
+            if (kv.first != "per_layer_token_embd.weight") skeleton += (double) kv.second.bytes;
+        const double experts = 48.0 * NEXP * latent_args_.expert_bytes, du = (double) latent_dense_.bytes();
+        double mtp = 0;
+        std::error_code ec;
+        if (!g_mtp_path.empty()) {
+            const auto n = std::filesystem::file_size(g_mtp_path, ec);
+            if (!ec) mtp = (double) n;
+        }
+        uint64_t phys = 0;
+        size_t plen = sizeof phys;
+        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        const double ws = (double) cx_->recommended_working_set();
+        const bool fits = latent_resident_fits((double) phys, ws, skeleton, experts, du, mtp);
+        const char* se = std::getenv("STRATA_METAL_STREAM");
+        stream_ = stream_choice(se, fits);
+        ArenaMem am;
+        am.phys = (double) phys;
+        am.working_set = ws;
+        std::fprintf(stderr, "strata metal: latent experts %s: resident they need %.2f GB (skeleton %.2f + experts %.2f + D/U %.2f + "
+                             "draft %.2f) + 12 GiB, the resident cap is %.2f GB (RAM %.2f GB, GPU working set %.2f GB)%s\n",
+                     stream_ ? "streamed from the SSD" : "resident", (skeleton + experts + du + mtp) / 1e9, skeleton / 1e9,
+                     experts / 1e9, du / 1e9, mtp / 1e9, resident_cap(am) / 1e9, phys / 1e9, ws / 1e9,
+                     se && *se ? (std::string("; STRATA_METAL_STREAM=") + se).c_str() : "");
+        if (!stream_) {
+            latent_a_ = cx_->wrap(const_cast<uint8_t*>(latent_experts_.blob(0, 0)), 48 * NEXP * (size_t) latent_args_.expert_bytes,
+                                  NEXP * (size_t) latent_args_.expert_bytes);
+            if (!latent_a_.handle) { err = "metal latent: cannot wrap the expert file"; return false; }
+        }
+    } else {
+        stream_ = ExpertStream::wanted(f_, *cx_);
+    }
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
-        if (!st_->open(f_, err)) return false;
+        if (!(latent_on_ ? st_->open_latent(f_, latent_experts_path_, latent_args_.expert_bytes, latent_args_.up_off,
+                                            latent_args_.down_off, err)
+                         : st_->open(f_, err)))
+            return false;
     } else {
         {   // read ahead the weights, not the n-gram table: in a Gyro file it is 28.8 GB in the middle of the one file, read by the host from
             // the SSD a few rows at a time (src/ngram/ple_reader.cpp), and must not fill the page cache
@@ -755,7 +824,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (st_pred_) predL_ = A(4 * (size_t) 48 * MAXT * 512);
         if (st_pred_ && st_->ahead2() > 0) predL2_ = A(4 * (size_t) 48 * MAXT * 512);
     }
-    ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
+    // A pack whose weights carry per-layer embeddings must not run without them: PLE off used to be a silent
+    // degradation - the model answered, fluently and wrongly - with only "PLE OFF" in the startup line.  The PLE
+    // table comes from the pack's PLE file (ple-fp8.gguf) and the block needs every ple_* tensor, so this is either
+    // an incomplete model folder or a mismatch between the folder and the config that named it.
+    const bool pack_has_ple = f_.find("blk.1.ple_key.weight") != nullptr;
+    ple_on_ = ss.ple.ready() && pack_has_ple;
+    if (pack_has_ple && !ple_on_) {
+        err = "the model has per-layer embeddings (blk.1.ple_key.weight) but they are not usable: the PLE table is "
+              "not open or one of its projection tensors is missing.  Serving it would run the model without PLE, "
+              "so it is refused instead.  Check that the pack's PLE file (ple-fp8.gguf) sits in the model folder, "
+              "is complete, and belongs to this model.";
+        std::fprintf(stderr, "strata metal: PLE is off, refusing to run: %s\n", err.c_str());
+        return false;
+    }
     if (ple_on_ && T("blk.1.ple_conv1d.weight").type == ref::F32) {
         const gguf::Tensor& k = T("blk.1.ple_conv1d.weight");
         const size_t ne = k.bytes / 4;
@@ -794,22 +876,32 @@ bool Window::latent_init(std::string& err) {
         err = "metal latent: expected 48 layers and 512 experts";
         return false;
     }
-    const size_t gu_row = ref::row_bytes(ref::Q3_K, width);
-    const size_t down_row = ref::row_bytes(ref::IQ4_NL, NFF);
+    // Two expert layouts: column-scaled Q3_K gate/up with IQ4_NL down, or NVFP4 (ggml type 40) for all three with the
+    // per-expert scalars {s_gate, s_up, s_down, 0} in a 16-byte tail and no column scale.
+    const auto& first = layout.fmt.front();
+    const bool nv = first.gu_type == ref::NVFP4;
+    const size_t gu_row = nv ? first.gu_row : ref::row_bytes(ref::Q3_K, width);
+    const size_t down_row = nv ? first.d_row : ref::row_bytes(ref::IQ4_NL, NFF);
     const size_t up_off = gu_row * NFF, down_off = 2 * up_off;
-    const size_t blob = down_off + down_row * width;
+    const size_t tail_off = nv ? down_off + down_row * width : 0;
+    const size_t blob = down_off + down_row * width + (nv ? 4 * sizeof(float) : 0);
+    if (nv && (gu_row != size_t(width) / 64 * 36 || down_row != size_t(NFF) / 64 * 36)) {
+        err = "metal latent: unexpected NVFP4 row size";
+        return false;
+    }
     std::vector<float> inverse;
     inverse.reserve(layers * width);
     for (const auto& fmt : layout.fmt) {
-        if (fmt.n_embd != width || fmt.n_ff != NFF || fmt.gu_type != ref::Q3_K ||
-            fmt.d_type != ref::IQ4_NL || fmt.gu_row != gu_row || fmt.d_row != down_row ||
-            fmt.up_off != up_off || fmt.down_off != down_off || fmt.bytes != blob ||
-            !fmt.gu_colscale || fmt.had_gu || fmt.had_d) {
-            err = "metal latent: expected a uniform colscaled Q3_K/IQ4_NL expert layout";
+        const bool shape = fmt.n_embd == width && fmt.n_ff == NFF && fmt.gu_row == gu_row && fmt.d_row == down_row &&
+                           fmt.up_off == up_off && fmt.down_off == down_off && fmt.bytes == blob && !fmt.had_gu && !fmt.had_d;
+        const bool q3k = !nv && fmt.gu_type == ref::Q3_K && fmt.d_type == ref::IQ4_NL && fmt.gu_colscale;
+        const bool fp4 = nv && fmt.gu_type == ref::NVFP4 && fmt.d_type == ref::NVFP4 && !fmt.gu_colscale && fmt.tail_off == tail_off;
+        if (!shape || !(q3k || fp4)) {
+            err = "metal latent: expected a uniform colscaled Q3_K/IQ4_NL or NVFP4 expert layout";
             return false;
         }
         for (uint32_t i = 0; i < width; ++i) {
-            const float v = fmt.gu_colscale[i];
+            const float v = nv ? 1.0f : fmt.gu_colscale[i];
             if (!std::isfinite(v) || v <= 0.0f) {
                 err = "metal latent: invalid inverse scale";
                 return false;
@@ -818,10 +910,12 @@ bool Window::latent_init(std::string& err) {
         }
     }
     if (!latent_dense_.open(dense, layers, groups, N, width, err)) return false;
-    if (latent_dense_.fmt() != 4) {
-        err = "metal latent: D/U must be Q4_0 (STRATA_LATENT_DENSE_FMT=4)";
+    if (latent_dense_.fmt() != 4 && latent_dense_.fmt() != 8) {
+        err = "metal latent: D/U must be Q4_0 or Q8_0 (STRATA_LATENT_DENSE_FMT=4 or 8)";
         return false;
     }
+    latent_nv_ = nv;
+    latent_du_type_ = latent_dense_.fmt() == 8 ? ref::Q8_0 : ref::Q4_0;
     if (!latent_experts_.open(experts, layers, NEXP, blob, err)) return false;
     const char* labels = std::getenv("STRATA_LATENT_LABELS");
     const auto label_path = labels && *labels ? std::filesystem::path(labels)
@@ -837,13 +931,13 @@ bool Window::latent_init(std::string& err) {
         return false;
     }
     const size_t layer_du = latent_dense_.d_bytes() + latent_dense_.u_bytes();
-    const size_t layer_a = NEXP * blob;
     latent_du_ = cx_->wrap(const_cast<uint8_t*>(latent_dense_.d(0)), latent_dense_.bytes(), layer_du);
-    latent_a_ = cx_->wrap(const_cast<uint8_t*>(latent_experts_.blob(0, 0)), layers * layer_a, layer_a);
-    if (!latent_du_.handle || !latent_a_.handle) {
-        err = "metal latent: cannot wrap the D/U or expert file";
+    if (!latent_du_.handle) {
+        err = "metal latent: cannot wrap the D/U file";
         return false;
     }
+    // experts.bin is wrapped whole by init when it stays resident, else streamed into the arena
+    latent_experts_path_ = experts;
     latent_labels_ = cx_->alloc(label_bytes);
     std::memcpy(latent_labels_.ptr, groups_by_expert.data(), label_bytes);
     latent_inv_ = cx_->alloc(inverse.size() * sizeof(float));
@@ -854,12 +948,23 @@ bool Window::latent_init(std::string& err) {
     latent_grouped_u_ = grouped && !std::strcmp(grouped, "1");
     if (latent_grouped_u_) latent_group_active_ = cx_->alloc(sizeof(uint32_t) * MAXT * groups);
     latent_args_ = {0, groups, N, width, NFF, TOPK, P_TOKENT, uint32_t(latent_dense_.u_row_bytes()),
-                    uint32_t(gu_row), uint32_t(down_row), uint32_t(up_off), uint32_t(down_off), uint32_t(blob)};
+                    uint32_t(gu_row), uint32_t(down_row), uint32_t(up_off), uint32_t(down_off), uint32_t(blob),
+                    uint32_t(tail_off)};
     const char* verify_fast = std::getenv("STRATA_METAL_LATENT_VERIFY_FAST");
     latent_fast_verify_ = latent_grouped_u_ && verify_fast && std::strcmp(verify_fast, "1") == 0;
     latent_lib_ = cx_->compile({"quant.metal", "units.metal", "latent_routed.metal"});
+    // The window reads the model from the wrapped files; the device copies of the dense weights the shared host code
+    // uploaded for the CUDA-shaped kernels are never read here (as with SSD streaming: stream_arena), and beside a pack
+    // that fills a 64 GB Mac they only push memory into the compressor and the swap.
+    // STRATA_METAL_KEEP_HOST_WEIGHTS=1 keeps them.
+    if (!(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
+        const uint64_t g = strata::gpu::purge_device_allocations(16u << 20);
+        std::fprintf(stderr, "strata metal: %.2f GB of the host code's device weight copies given back (unused by the Metal "
+                             "window)\n", g / 1e9);
+    }
     latent_on_ = true;
-    std::fprintf(stderr, "strata metal: l%u Q3_K/IQ4_NL experts and Q4_0 D/U ready\n", width);
+    std::fprintf(stderr, "strata metal: l%u %s experts and %s D/U ready\n", width, nv ? "NVFP4" : "Q3_K/IQ4_NL",
+                 latent_du_type_ == ref::Q8_0 ? "Q8_0" : "Q4_0");
     if (latent_grouped_u_) std::fprintf(stderr, "strata metal: pool routed rows by group before U\n");
     return true;
 }
@@ -877,30 +982,46 @@ void Window::latent_routed(std::vector<mtl::Dispatch>& ds, int layer, int ntok) 
     const bool narrow = ntok == 1 && decode_tiles && std::strcmp(decode_tiles, "1") == 0;
     const bool verify = fast_verify(ntok);
     const uint32_t gate_rows = verify ? 32 : narrow ? 16 : 4;
-    const gguf::Tensor d_weight{"", {N, args.groups * args.latent}, ref::Q4_0,
+    const gguf::Tensor d_weight{"", {N, args.groups * args.latent}, latent_du_type_,
                                 du_offset, latent_dense_.d_bytes()};
     gemv(ds, d_weight, XF_, latent_d_, args.groups * args.latent, ntok, 0, &latent_du_);
-    auto run = [&](const char* name, std::vector<mtl::Arg> buffers, uint32_t grid, uint32_t rows) {
+    // SSD streaming: the routed experts' kernels read their slots in the arena (function constant 20; smap and the
+    // arena's other chunks after the arguments), the experts buffer is the arena's first chunk
+    auto run = [&](const char* name, std::vector<mtl::Arg> buffers, uint32_t grid, uint32_t rows, bool experts = false) {
         mtl::Dispatch d;
-        d.p = P(latent_lib_, name, {}, name);
+        const bool arena = experts && stream_;
+        d.p = arena ? P(latent_lib_, name, mtl::Constants().b(20, true), std::string(name) + "#arena") : P(latent_lib_, name, {}, name);
         d.args = std::move(buffers);
         d.args.push_back(mtl::Arg::V(args));
+        if (arena) {
+            d.args.push_back(mtl::Arg::B(st_->smap(), (size_t) layer * NEXP * 4));
+            for (int c = 1; c < 4; ++c) d.args.push_back(mtl::Arg::B(st_->chunk(c)));
+        }
         d.grid[0] = grid;
         d.grid[1] = rows;
         d.tg[0] = 128;
         push(ds, d);
     };
-    run("latent_colscale", {mtl::Arg::B(latent_d_), mtl::Arg::B(latent_inv_, scale_offset)},
-        (ntok * args.groups * args.latent + 127) / 128, 1);
-    const char* gate_kernel = verify ? "latent_gate_up_4"
-                                    : narrow ? "latent_gate_up_8" : "latent_gate_up";
+    if (!latent_nv_)
+        run("latent_colscale", {mtl::Arg::B(latent_d_), mtl::Arg::B(latent_inv_, scale_offset)},
+            (ntok * args.groups * args.latent + 127) / 128, 1);
+    const bool du8 = latent_du_type_ == ref::Q8_0;
+    // NVFP4's gate/up is fastest on 8 lanes (16 rows a threadgroup) in the verify windows as well: 87 us a dispatch
+    // against 100 on 4 lanes and 98 on 16 (M5 Max).
+    const bool nv8 = latent_nv_ && (verify || narrow);
+    const char* gate_kernel = latent_nv_ ? (nv8 ? "latent_gate_up_nv_8" : "latent_gate_up_nv")
+                                         : (verify ? "latent_gate_up_4" : narrow ? "latent_gate_up_8" : "latent_gate_up");
+    const mtl::Arg expert_arg = stream_ ? mtl::Arg::B(st_->chunk(0)) : mtl::Arg::B(latent_a_, a_offset);
+    // the host's turn (SSD streaming): ids_ is written (moe_route above), no kernel has read this layer's experts yet
+    if (cuts_) cuts_->push_back((int) ds.size());
     run(gate_kernel,
-        {mtl::Arg::B(latent_a_, a_offset),
+        {expert_arg,
          mtl::Arg::B(latent_labels_, label_offset), mtl::Arg::B(ids_), mtl::Arg::B(latent_d_), mtl::Arg::B(h_)},
-        args.ff / gate_rows, entries);
+        args.ff / (nv8 ? 16 : gate_rows), entries, true);
     const bool down_narrow = verify || narrow;
-    run(down_narrow ? "latent_down_4" : "latent_down", {mtl::Arg::B(latent_a_, a_offset), mtl::Arg::B(ids_),
-                         mtl::Arg::B(h_), mtl::Arg::B(latent_down_)}, args.latent / (down_narrow ? 32 : 4), entries);
+    run(latent_nv_ ? (down_narrow ? "latent_down_nv_4" : "latent_down_nv") : (down_narrow ? "latent_down_4" : "latent_down"),
+        {expert_arg, mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(latent_down_)}, args.latent / (down_narrow ? 32 : 4),
+        entries, true);
     const auto u_weights = mtl::Arg::B(latent_du_, du_offset + latent_dense_.d_bytes());
     if (latent_grouped_u_) {
         const uint32_t group_rows = ntok * args.groups;
@@ -908,11 +1029,19 @@ void Window::latent_routed(std::vector<mtl::Dispatch>& ds, int layer, int ntok) 
         run("latent_group_reduce", {mtl::Arg::B(latent_labels_, label_offset), mtl::Arg::B(ids_),
              mtl::Arg::B(wts_), mtl::Arg::B(latent_down_), mtl::Arg::B(latent_d_),
              mtl::Arg::B(latent_group_active_)}, (group_rows * args.latent + 127) / 128, 1);
-        const char* u_kernel = verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u";
-        run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
-             mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        if (ntok > 1 && verify) {
+            // Multi-token U projection: read each group's U weight matrix once across all active tokens.
+            const char* u_kernel = du8 ? "latent_group_u_mt_q8_8" : "latent_group_u_mt_8";
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / 16, args.groups);
+        } else {
+            const char* u_kernel = du8 ? (verify ? "latent_group_u_q8_4" : narrow ? "latent_group_u_q8_8" : "latent_group_u_q8")
+                                       : (verify ? "latent_group_u_4" : narrow ? "latent_group_u_8" : "latent_group_u");
+            run(u_kernel, {u_weights, mtl::Arg::B(latent_d_),
+                 mtl::Arg::B(latent_group_active_), mtl::Arg::B(ye_)}, args.hidden / gate_rows, group_rows);
+        }
     } else {
-        run("latent_u", {u_weights, mtl::Arg::B(latent_labels_, label_offset),
+        run(du8 ? "latent_u_q8" : "latent_u", {u_weights, mtl::Arg::B(latent_labels_, label_offset),
              mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::B(latent_down_),
              mtl::Arg::B(ye_)}, (args.hidden + 3) / 4, entries);
     }
@@ -948,11 +1077,17 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     if (fast_verify(ntok)) {
         if (wb == &latent_du_ && ty == ref::Q4_0) {
             L = 8; Rr = 1; S = 4; K = 1;
+        } else if (wb == &latent_du_ && ty == ref::Q8_0) {
+            L = 8; Rr = 2; S = 4; K = 1;
         } else if (!wb && ty == ref::Q8_0) {
             if (n_in == N && n_out == n_vocab_) { L = 1; Rr = 1; S = 2; K = 1; }
             else if (n_in == 6144 && n_out == N) { L = 16; Rr = 2; S = 4; K = 1; }
-            else if (n_in == N && n_out >= 10240) { L = 8; Rr = 1; S = 8; K = 1; }
+            else if (n_in == N && n_out >= 10240) {
+                if (!m5_layout()) { L = 8; Rr = 2; S = 4; K = 1; }
+                else              { L = 8; Rr = 1; S = 8; K = 1; }
+            }
             else if (n_in == N && n_out == 6144) { L = 8; Rr = 2; S = 4; K = 1; }
+            else if (n_in == N && n_out == 640) { L = 32; Rr = 2; S = 4; K = 1; }
         }
     }
     const std::string fn = "gemv_" + std::to_string(ty) + "_" + std::to_string(L) + "_" + std::to_string(Rr) + "_" +
@@ -1009,11 +1144,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool q8 = is_q8(tdn) && is_q8(tup);
     const bool injf = q8 && !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
-    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+    const bool bf16_r2 = !q8 && !injf;
+    const char* dn = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_r2_8_8";
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
+    d2.grid[0] = bf16_r2 ? (LR + HC + 1) / 2 : (LR + HC);
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;
@@ -1722,12 +1858,14 @@ bool Window::stream_arena(std::string& err) {
                                                      "resident of 128)" : "");
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    // (the latent layout's prompts run the prompt chain, Window::prompt, which places its own buffers in the arena)
+    const bool pg_on = !(epg && std::string(epg) == "0") && !latent_on_;
+    const int min_slots = pg_on || latent_on_ ? 576 : 64;   // a prompt chunk's layer needs up to 512 experts at once
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
-        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
+        if (st_->make_arena(*cx_, (uint64_t) budget, prof, min_slots, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step); }))
             break;
         if (st_->shrink_to() == 0 || tries == 4) return false;
@@ -2115,10 +2253,124 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
         std::memcpy(ghist_[hp_][i].ptr, c.gdn.data() + i * (gs + hs) + gs, hs);
     }
     std::memcpy(pleHist_.ptr, c.ple.data(), c.ple.size());
+    if (ple_hist_.size() * sizeof(float) == c.ple.size())
+        std::memcpy(ple_hist_.data(), c.ple.data(), c.ple.size());
     for (size_t j = 0; j < tail_.size(); ++j) {
         std::memcpy(tail_[j].ptr, c.tails.data() + j * ts, ts);
         std::memcpy(dead_[j].ptr, c.dead.data() + j * dsz, dsz);
     }
+    return true;
+}
+
+namespace {
+constexpr int kMetalKvFormat = 0x4D544C31; // 'MTL1'
+inline size_t metal_kv_pooled_bytes(size_t cells) { return ((cells + 3) / 4 + 2) * 512; }
+inline void metal_buf_to_conv(strata::core::ConversationBuffer& dst, const mtl::Buffer& src,
+                              size_t n, size_t keep_prefix, size_t* reused_bytes) {
+    const size_t reuse = std::min(keep_prefix, std::min(dst.size(), n));
+    dst.resize_for_overwrite(n);
+    if (reused_bytes) *reused_bytes += reuse;
+    if (n > reuse) {
+        dst.visit(reuse, n - reuse, [&](uint8_t* p, size_t cnt, size_t at) {
+            std::memcpy(p, (const uint8_t*) src.ptr + at, cnt);
+            return true;
+        });
+    }
+}
+} // namespace
+
+size_t Window::kv_snapshot_bytes(int64_t upto, bool include_draft) const {
+    const size_t cells = (size_t) std::max<int64_t>(0, std::min<int64_t>(upto, max_cells_));
+    const size_t per_layer = cells * 512 * 2 + cells * 16 * 2 + metal_kv_pooled_bytes(cells);
+    const size_t n_layers = kq_.size() + (include_draft && mtp_on_ && !mkq_.empty() ? 1 : 0);
+    return n_layers * per_layer;
+}
+
+bool Window::kv_snapshot_save(std::vector<strata::core::ConversationKv>& kv, int64_t upto, bool include_draft,
+                              int64_t unchanged, size_t* reused_bytes, std::string& err) {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv snapshot upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_main = kq_.size();
+    const size_t n_total = n_main + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) kv.resize(n_total);
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    const size_t keep_cells = unchanged > 0 ? (size_t) std::min<int64_t>(unchanged, upto) : 0;
+    auto save_layer = [&](strata::core::ConversationKv& out, const mtl::Buffer& k, const mtl::Buffer& v,
+                          const mtl::Buffer& ks, const mtl::Buffer& vs, const mtl::Buffer& pl,
+                          size_t layer_keep_cells) {
+        const bool can_reuse = layer_keep_cells > 0 && out.format == kMetalKvFormat && out.cells >= (int64_t) layer_keep_cells;
+        const size_t keep_k = can_reuse ? layer_keep_cells * 512 : 0;
+        const size_t keep_s = can_reuse ? layer_keep_cells * 16 : 0;
+        out.format = kMetalKvFormat;
+        out.cells = upto;
+        out.heads = 2;
+        out.head_dim = 256;
+        out.page_size = 1;
+        out.pooled_rows = (int64_t) ((cells + 3) / 4 + 2);
+        out.idx_dim = 128;
+        metal_buf_to_conv(out.k, k, std::min(kb, k.bytes), keep_k, reused_bytes);
+        metal_buf_to_conv(out.v, v, std::min(kb, v.bytes), keep_k, reused_bytes);
+        metal_buf_to_conv(out.k_scale, ks, std::min(sb, ks.bytes), keep_s, reused_bytes);
+        metal_buf_to_conv(out.v_scale, vs, std::min(sb, vs.bytes), keep_s, reused_bytes);
+        metal_buf_to_conv(out.pooled, pl, std::min(pb, pl.bytes), 0, nullptr);
+    };
+    for (size_t j = 0; j < n_main; ++j)
+        save_layer(kv[j], kq_[j], vq_[j], ksc_[j], vsc_[j], pooled_[j], keep_cells);
+    if (with_draft) {
+        const size_t draft_keep = keep_cells > 0 ? keep_cells - 1 : 0;
+        save_layer(kv[n_main], mkq_[0], mvq_[0], mksc_[0], mvsc_[0], mpooled_[0], draft_keep);
+    }
+    return true;
+}
+
+bool Window::kv_snapshot_validate(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                                  bool include_draft, std::string& err) const {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv snapshot upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_total = kq_.size() + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) { err = "metal window: kv snapshot layer count mismatch"; return false; }
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    for (size_t j = 0; j < n_total; ++j) {
+        const auto& l = kv[j];
+        if (l.format != kMetalKvFormat || l.cells != upto ||
+            l.k.size() < kb || l.v.size() < kb ||
+            l.k_scale.size() < sb || l.v_scale.size() < sb || l.pooled.size() < pb) {
+            err = "metal window: kv snapshot payload invalid";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Window::kv_snapshot_restore(const std::vector<strata::core::ConversationKv>& kv, int64_t upto,
+                                 bool include_draft, std::string& err) {
+    if (upto < 0 || upto > max_cells_) { err = "metal window: kv restore upto out of range"; return false; }
+    const bool with_draft = include_draft && mtp_on_ && !mkq_.empty();
+    const size_t n_main = kq_.size();
+    const size_t n_total = n_main + (with_draft ? 1 : 0);
+    if (kv.size() != n_total) { err = "metal window: kv restore layer count mismatch"; return false; }
+    const size_t cells = (size_t) upto;
+    const size_t kb = cells * 512, sb = cells * 16, pb = metal_kv_pooled_bytes(cells);
+    auto restore_layer = [&](const strata::core::ConversationKv& in, const mtl::Buffer& k, const mtl::Buffer& v,
+                             const mtl::Buffer& ks, const mtl::Buffer& vs, const mtl::Buffer& pl) -> bool {
+        if (in.format != kMetalKvFormat || in.k.size() < kb || in.v.size() < kb ||
+            in.k_scale.size() < sb || in.v_scale.size() < sb) {
+            err = "metal window: kv restore buffer too small";
+            return false;
+        }
+        const size_t pcopy = std::min({pb, in.pooled.size(), pl.bytes});
+        return in.k.read(k.ptr, 0, std::min(kb, k.bytes)) &&
+               in.v.read(v.ptr, 0, std::min(kb, v.bytes)) &&
+               in.k_scale.read(ks.ptr, 0, std::min(sb, ks.bytes)) &&
+               in.v_scale.read(vs.ptr, 0, std::min(sb, vs.bytes)) &&
+               in.pooled.read(pl.ptr, 0, pcopy);
+    };
+    for (size_t j = 0; j < n_main; ++j)
+        if (!restore_layer(kv[j], kq_[j], vq_[j], ksc_[j], vsc_[j], pooled_[j])) return false;
+    if (with_draft)
+        if (!restore_layer(kv[n_main], mkq_[0], mvq_[0], mksc_[0], mvsc_[0], mpooled_[0])) return false;
     return true;
 }
 
@@ -2541,6 +2793,26 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    static const bool batched_on = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_BATCHED");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool tail_only = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_TAIL_ONLY");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    int64_t src_skip = 0;
+    if (tail_only && mtp_prompt_end_ > 2056) {
+        const int64_t keep_from = mtp_prompt_end_ - 2056;
+        if (cell0 + n <= keep_from) return true;
+        if (cell0 < keep_from) {
+            src_skip = keep_from - cell0;
+            next_tokens += src_skip;
+            cell0 += src_skip;
+            n -= src_skip;
+        }
+    }
+    if (batched_on && pb_.C > 0 && n >= 32 && mtp_prefill_batched(next_tokens, n, cell0, src_skip, err)) return true;
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -2553,7 +2825,7 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     nb_ = false;
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
-        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
+        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) (src_skip + c) * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);
     }
     membp_ = nullptr;
@@ -2672,7 +2944,9 @@ std::string gu2_tile(int t) {
     if (t == ref::Q8_0 || t == ref::IQ4_XS) return "_16_64_32_2";
     return "_16_64_16_2";
 }
-std::string dn2_tile(int t) { return t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q8_0 ? "_16_64_32_2" : "_16_64_16_2"; }
+std::string dn2_tile(int t) {
+    return t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q8_0 || t == ref::NVFP4 ? "_16_64_32_2" : "_16_64_16_2";
+}
 }  // namespace
 
 struct Window::PromptGemm {
@@ -3205,6 +3479,34 @@ bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, co
     g_the_window->activate(0);
     return ok;
 }
+bool window_kv_bytes(const strata::core::SessionState* ss, int64_t upto, bool include_draft, size_t& bytes, std::string& err) {
+    (void) ss;
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    bytes = g_the_window->kv_snapshot_bytes(upto, include_draft);
+    return true;
+}
+bool window_kv_save(std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss, int64_t upto,
+                    bool include_draft, int64_t unchanged, size_t* reused_bytes, std::string& err) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    g_the_window->activate(g_the_window->set_of(ss));
+    const bool ok = g_the_window->kv_snapshot_save(kv, upto, include_draft, unchanged, reused_bytes, err);
+    g_the_window->activate(0);
+    return ok;
+}
+bool window_kv_validate(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                        int64_t upto, bool include_draft, std::string& err) {
+    (void) ss;
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    return g_the_window->kv_snapshot_validate(kv, upto, include_draft, err);
+}
+bool window_kv_restore(const std::vector<strata::core::ConversationKv>& kv, const strata::core::SessionState* ss,
+                       int64_t upto, bool include_draft, std::string& err) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    g_the_window->activate(g_the_window->set_of(ss));
+    const bool ok = g_the_window->kv_snapshot_restore(kv, upto, include_draft, err);
+    g_the_window->activate(0);
+    return ok;
+}
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     return ((Window*) w)->slots_init(slots, err);
 }
@@ -3225,6 +3527,7 @@ bool window_commit(void* w, int n_keep, std::string& err) {
     return ok;
 }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
+const float* window_logits(void* w) { return ((Window*) w)->logits_ptr(); }
 
 // the MTP hook (src/core/mtp.cpp under STRATA_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {

@@ -108,6 +108,10 @@ public:
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
     void free(Buffer& b);
+    // A scratch buffer's memory lent to the OS while idle (volatile: it may be discarded under memory pressure, never
+    // swapped) and taken back before use.  Taking it back returns false when the contents were discarded (they read as zeros).
+    // Only for a whole buffer made by alloc(): a wrapped file or a view onto another allocation is left as it is.
+    bool set_idle(Buffer& b, bool idle);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
     // times over; commits and waits.  Returns the GPU time (GPUEndTime - GPUStartTime) in seconds.
@@ -116,7 +120,11 @@ public:
     void drop_mark(void* token);  // drop a token without waiting (an event recorded again, or destroyed, before it was waited on)
     void split_runs();   // commit the batched dispatches as their own command buffer, without waiting
     void flush_runs();   // commit and wait for the dispatches batched since the last flush
-    double run(const std::vector<Dispatch>& ds, int reps = 1, bool concurrent = false, bool barrier_between = false);
+    // Cumulative host wall time for synchronous command buffers, in milliseconds.
+    struct RunTiming {
+        double encode_ms = 0, commit_ms = 0, wait_ms = 0;
+    };
+    double run(const std::vector<Dispatch>& ds, int reps = 1, bool concurrent = false, bool barrier_between = false, RunTiming* timing = nullptr);
     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
     double run_graph(const std::vector<Dispatch>& ds);

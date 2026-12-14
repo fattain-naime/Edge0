@@ -27,7 +27,7 @@
 <a href="https://huggingface.co/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-hf-badge.svg" alt="Hugging Face / Edge0-35B-A3B-preview" height="18"></a> <a href="https://huggingface.co/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-hf-badge.svg" alt="Hugging Face / Edge0-8B-A1B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-35B-A3B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-8B-A1B-preview" height="18"></a>
 </p>
 
-<p align="center">English · <a href="README_zh.md">中文</a> · <a href="README_ja.md">日本語</a> · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a></p>
+<p align="center">English · <a href="README_zh.md">中文</a> · <a href="README_ja.md">日本語</a> · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a> · <a href="README_ko.md">한국어</a></p>
 
 <p align="center"><a href="#news">News</a> · <a href="#about">About</a> · <a href="#models">Models</a> · <a href="#quality">Quality</a> · <a href="#benchmark">Benchmark</a> · <a href="#getting-started">Getting started</a></p>
 
@@ -104,8 +104,8 @@ They run on edge0-strata through `edge0-infer serve` and `edge0-infer chat`, on 
 
 | Tier | Released checkpoint | Inference profile | Engine |
 |---|---|---|---|
-| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K or NVFP4 latent experts (1792), 48 layers, 512 experts, K=10 | edge0-strata ✅ (Linux or Windows, NVIDIA GPU; macOS Apple Silicon, Metal, Q3_K) |
-| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K or NVFP4 latent experts (1280), 48 layers, 512 experts, K=10 | edge0-strata ✅ (Linux or Windows, NVIDIA GPU; macOS Apple Silicon, Metal, Q3_K) |
+| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K or NVFP4 latent experts (1792), 48 layers, 512 experts, K=10 | edge0-strata ✅ (Linux or Windows, NVIDIA GPU; macOS Apple Silicon, Metal) |
+| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K or NVFP4 latent experts (1280), 48 layers, 512 experts, K=10 | edge0-strata ✅ (Linux or Windows, NVIDIA GPU; macOS Apple Silicon, Metal) |
 
 <details open>
 <summary><h3>Model overview · 145B Q3_K</h3></summary>
@@ -155,7 +155,7 @@ All throughput figures are in tok/s. The headline uses **145B Q3_K** on RTX 5090
 
 Highlighted rows show Q3_K. Click the table to view it at full size.
 
-<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Complete seven-row Edge0-145B speed table: 4K and 16K prefill, chat and agent decode, all measured machines and builds" width="1400"></a>
+<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Complete eight-row Edge0-145B speed table: 4K and 16K prefill, chat and agent decode, all measured machines and builds" width="1400"></a>
 
 <details>
 <summary>Copyable 145B speed data</summary>
@@ -165,6 +165,7 @@ Highlighted rows show Q3_K. Click the table to view it at full size.
 | RTX 5090 D 24 GB | Q3_K | 2169.9 | 3554.9 | 99.7 | **121.2** |
 | RTX 5090 D 24 GB | NVFP4 | 1839.6 | 3165.7 | 79.6 | 98.3 |
 | RTX 4090 24 GB | Q3_K | 2042.0 | 3179.4 | 69.9 | 91.7 |
+| RTX 3090 24 GB (community-measured) | Q3_K | 1195.5 | 1481.2 | 48.6 | 52.8 |
 | RTX Spark N1X 60 GiB | Q3_K | 674.0 | 770.3 | 37.7 | 36.7 |
 | RTX Spark N1X 60 GiB | NVFP4 | 821.2 | 922.4 | 40.1 | 46.0 |
 | Apple M2 Ultra (Metal) | Q3_K | 755.6 | 800.3 | 60.9 | 57.0 |
@@ -184,6 +185,8 @@ nothing counted twice.
 See [Usage & troubleshooting](#usage-help) for memory-saving options.
 
 The 16 GiB VRAM + 20 GiB RAM budget is a test limit, not a minimum system requirement. The Apple M2 Ultra row is a Metal measurement.
+
+The `RTX 3090 24 GB (community-measured)` row is a community result on an RTX 3090 24 GB, measured with Edge0 v0.2.0 (`3203c39`) and the stock `edge0-infer serve` defaults. Source: [MAJOR//minor, CUDA Recipes 006](https://majorminor.xyz/research/cuda-recipes-006) and [raw results](https://github.com/majorminorlabs/cuda-recipes/tree/main/006-edge0-145b).
 
 </details>
 
@@ -332,7 +335,7 @@ the same endpoints as on one card. `--peer-device` cannot be combined with `--la
 
 ⬇️ **Download:** **[GitHub Releases](https://github.com/Edge0-AI/Edge0/releases)**
 
-Open **Edge0 Chat** on Windows or macOS (Apple Silicon). Under **Models**, download a model from Hugging Face or ModelScope, or add a model folder you already have, such as `Edge0-145B-q3k`, then load it to run the model locally. On macOS the app offers and runs the Q3_K models only. To build the app from source, follow the [Edge0 Chat](edge0-infer/examples/desktop/README.md) guide.
+Open **Edge0 Chat** on Windows or macOS (Apple Silicon). Under **Models**, download a model from Hugging Face or ModelScope, or add a model folder you already have, such as `Edge0-145B-q3k`, then load it to run the model locally. On macOS the app offers all four folders and runs them on Metal; the NVFP4 folders keep the whole expert pool in unified memory. To build the app from source, follow the [Edge0 Chat](edge0-infer/examples/desktop/README.md) guide.
 
 </details>
 
@@ -346,9 +349,17 @@ Open **Edge0 Chat** on Windows or macOS (Apple Silicon). Under **Models**, downl
            "model": "./model-skeleton.gguf", "gpu": false}
 ```
 
-and `--vision` to `"args"`. `strata-vision` is not in this repository: `setup.py --setup --vision yes` fetches it, or
-build `tools/vision` in a Strata checkout. The log then says `images on`; send a picture with `/image` in the chat, or an
-`image_url` part over the OpenAI API.
+and `--vision` to `"args"`. `strata-vision` comes with the engine archive that `setup.py --setup --vision yes` fetches.
+Its source is also in this repository, at `edge0-strata/tools/vision/`: a separate CMake project that the main build does not
+compile, built against a llama.cpp checkout at the engine's pinned commit (`third_party/llama.cpp` is not vendored; a tree
+whose main CMake fetched it has one under `build/_deps/strata_llamacpp-src`):
+
+```sh
+cmake -S edge0-strata/tools/vision -B build-vision -DLLAMA_DIR=/path/to/llama.cpp
+cmake --build build-vision --target strata-vision
+```
+
+The log then says `images on`; send a picture with `/image` in the chat, or an `image_url` part over the OpenAI API.
 
 </details>
 
@@ -485,7 +496,9 @@ ctest --preset cpu -L "L0|L1"
 ```
 
 Workflow: fork → feature branch → PR against `main`. Please keep the
-tests passing and add tests for new behavior.
+tests passing and add tests for new behavior. Agree on a behavior change
+in an issue first, put related fixes in one PR, and keep at most two of
+your PRs open.
 
 </details>
 

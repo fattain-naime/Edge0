@@ -22,7 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
-from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
+from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, MIN_ANSWER_ROOM, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
@@ -223,12 +223,16 @@ class MaxTokens(unittest.TestCase):
         for api in ("openai", "anthropic"):
             _, _, pa, _ = self.call(api, max_tokens=1)
             over = pa - pt0                          # the Anthropic template may differ slightly
-            with self.subTest(api=api, room=5):     # a few tokens left: the budget is exactly those
-                text = "y" * (CTX - CTX_SLACK - overhead - over - 5)
+            with self.subTest(api=api, room=MIN_ANSWER_ROOM):   # room for an answer: the budget is exactly that
+                text = "y" * (CTX - CTX_SLACK - overhead - over - MIN_ANSWER_ROOM)
                 s, b, pt, ct = self.call(api, text=text, max_tokens=-1)
                 self.assertEqual(s, 200, b)
-                self.assertEqual(self.engine.last_max_new, 5)
-                self.assertEqual(ct, 5)
+                self.assertEqual(self.engine.last_max_new, MIN_ANSWER_ROOM)
+            with self.subTest(api=api, room=5):     # a few tokens left: rejected, not an answer cut off after 5
+                text = "y" * (CTX - CTX_SLACK - overhead - over - 5)
+                s, b, _, _ = self.call(api, text=text, max_tokens=-1)
+                self.assertEqual(s, 400, b)
+                self.assertIn("leaves only 5 tokens to answer", b["error"]["message"])
             with self.subTest(api=api, room=0):     # nothing left: rejected, not truncated
                 text = "y" * (CTX - CTX_SLACK - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
@@ -911,7 +915,7 @@ class EffortAtTheEnd(unittest.TestCase):
             old.write_bytes(b"... --turn-token ID ...")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertIsNone(effort_end_args({}, str(new), Tok()))
+                self.assertEqual(effort_end_args({}, str(new), Tok()), ["--tail-role-token", "8678"])
                 self.assertIsNone(effort_end_args({"effort_position": "start"}, str(new), Tok()))
                 self.assertEqual(effort_end_args({"effort_position": "end"}, str(new), Tok()),
                                  ["--tail-role-token", "8678"])
@@ -5295,6 +5299,25 @@ class SilentEngine(unittest.TestCase):
                 f.write("strata verify trace: dump\n" * 1500)
             engine.proc.poll.return_value = -6
             self.assertIn("a hang it caught", engine.death_note())
+
+    def test_death_note_surfaces_a_metal_command_buffer_failure(self):
+        # #248: the Metal refusal is the engine's last line but has no "strata"/"ERR" prefix. Without matching it the
+        # note on a Mac falls through to the Linux dmesg hint, which names the wrong cause and the wrong command.
+        import tempfile
+        engine = self.bare(0.3)
+        engine.last_err = None
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            with open(engine.log_path, "w", encoding="utf-8") as f:
+                f.write("strata metal: prompt kernels for chunks of 8192 rows\n")
+                f.write("mtl: command buffer failed: Insufficient Memory "
+                        "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\n")
+            engine.proc.poll.return_value = 5
+            note = engine.death_note()
+            self.assertIn("mtl: command buffer failed", note)    # its own words, not the generic hint
+            self.assertIn("Metal memory limit", note)            # and what to do about them
+            self.assertIn("STRATA_METAL_PROMPT_CHUNK=1024", note)
+            self.assertNotIn("dmesg", note)
 
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"

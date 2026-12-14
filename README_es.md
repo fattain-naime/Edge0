@@ -27,7 +27,7 @@
 <a href="https://huggingface.co/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-hf-badge.svg" alt="Hugging Face / Edge0-35B-A3B-preview" height="18"></a> <a href="https://huggingface.co/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-hf-badge.svg" alt="Hugging Face / Edge0-8B-A1B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-35B-A3B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-8B-A1B-preview" height="18"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README_zh.md">中文</a> · <a href="README_ja.md">日本語</a> · Español · <a href="README_fr.md">Français</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="README_zh.md">中文</a> · <a href="README_ja.md">日本語</a> · Español · <a href="README_fr.md">Français</a> · <a href="README_ko.md">한국어</a></p>
 
 <p align="center"><a href="#news">Novedades</a> · <a href="#about">Acerca de</a> · <a href="#models">Modelos</a> · <a href="#quality">Calidad</a> · <a href="#benchmark">Rendimiento</a> · <a href="#getting-started">Primeros pasos</a></p>
 
@@ -114,8 +114,8 @@ Se ejecuta en edge0-strata mediante `edge0-infer serve` y `edge0-infer chat`, en
 
 | Tamaño | Checkpoint publicado | Perfil de inferencia | Motor |
 |---|---|---|---|
-| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Expertos latentes Q3_K o NVFP4 (1792), 48 capas, 512 expertos, K=10 | edge0-strata ✅ (Linux o Windows, GPU NVIDIA; macOS Apple Silicon, Metal, Q3_K) |
-| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Expertos latentes Q3_K o NVFP4 (1280), 48 capas, 512 expertos, K=10 | edge0-strata ✅ (Linux o Windows, GPU NVIDIA; macOS Apple Silicon, Metal, Q3_K) |
+| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Expertos latentes Q3_K o NVFP4 (1792), 48 capas, 512 expertos, K=10 | edge0-strata ✅ (Linux o Windows, GPU NVIDIA; macOS Apple Silicon, Metal) |
+| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Expertos latentes Q3_K o NVFP4 (1280), 48 capas, 512 expertos, K=10 | edge0-strata ✅ (Linux o Windows, GPU NVIDIA; macOS Apple Silicon, Metal) |
 
 <a name="model-overview--145b-q3_k"></a>
 
@@ -173,7 +173,7 @@ Todas las tasas se expresan en tok/s. La cifra destacada corresponde a **145B Q3
 
 Las filas resaltadas corresponden a Q3_K. Haz clic en la tabla para verla a tamaño completo.
 
-<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Tabla completa de siete filas de Edge0-145B: prefill de 4K y 16K, decodificación de chat y agente, todos los equipos y formatos medidos" width="1400"></a>
+<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Tabla completa de ocho filas de Edge0-145B: prefill de 4K y 16K, decodificación de chat y agente, todos los equipos y formatos medidos" width="1400"></a>
 
 <details>
 <summary>Datos copiables de velocidad de 145B</summary>
@@ -183,6 +183,7 @@ Las filas resaltadas corresponden a Q3_K. Haz clic en la tabla para verla a tama
 | RTX 5090 D 24 GB | Q3_K | 2169.9 | 3554.9 | 99.7 | **121.2** |
 | RTX 5090 D 24 GB | NVFP4 | 1839.6 | 3165.7 | 79.6 | 98.3 |
 | RTX 4090 24 GB | Q3_K | 2042.0 | 3179.4 | 69.9 | 91.7 |
+| RTX 3090 24 GB (community-measured) | Q3_K | 1195.5 | 1481.2 | 48.6 | 52.8 |
 | RTX Spark N1X 60 GiB | Q3_K | 674.0 | 770.3 | 37.7 | 36.7 |
 | RTX Spark N1X 60 GiB | NVFP4 | 821.2 | 922.4 | 40.1 | 46.0 |
 | Apple M2 Ultra (Metal) | Q3_K | 755.6 | 800.3 | 60.9 | 57.0 |
@@ -198,6 +199,8 @@ Las filas resaltadas corresponden a Q3_K. Haz clic en la tabla para verla a tama
 Las filas `16 GiB VRAM + 20 GiB RAM` usan la misma RTX 5090 D 24 GB, no otra tarjeta. La VRAM se limita con `--vram-reserve-mib 8192`; la RAM del sistema, con un cgroup (`MemoryMax=20G`, sin swap). Con la residencia activada, **Q3_K** (40.81 GiB de pesos) ocupa 23.14 GiB VRAM + 31.28 GiB RAM, y **NVFP4** (47.79 GiB) ocupa 23.25 GiB VRAM + 38.27 GiB RAM en la misma tarjeta. Los conjuntos de expertos son disjuntos: nada se contabiliza dos veces.
 
 El presupuesto de 16 GiB VRAM + 20 GiB RAM es un límite de prueba, no un requisito mínimo del sistema. La fila Apple M2 Ultra es una medición con Metal.
+
+La fila `RTX 3090 24 GB (community-measured)` es un resultado de la comunidad, medido en una RTX 3090 24 GB, con Edge0 v0.2.0 (`3203c39`) y los valores predeterminados de `edge0-infer serve`. Fuente: [MAJOR//minor, CUDA Recipes 006](https://majorminor.xyz/research/cuda-recipes-006) y [los datos originales](https://github.com/majorminorlabs/cuda-recipes/tree/main/006-edge0-145b).
 
 </details>
 
@@ -339,7 +342,7 @@ El registro de arranque muestra la capa de la segunda tarjeta (`peer GPU 1: … 
 
 ⬇️ **Descargar:** **[GitHub Releases](https://github.com/Edge0-AI/Edge0/releases)**
 
-Abre **Edge0 Chat** en Windows o macOS (Apple Silicon). En **Models**, descarga un modelo desde Hugging Face o ModelScope, o añade una carpeta de modelo que ya tengas, como `Edge0-145B-q3k`, y cárgalo para ejecutarlo localmente. En macOS la aplicación solo ofrece y ejecuta los modelos Q3_K. Para compilar la aplicación desde el código fuente, sigue la guía de [Edge0 Chat](edge0-infer/examples/desktop/README.md).
+Abre **Edge0 Chat** en Windows o macOS (Apple Silicon). En **Models**, descarga un modelo desde Hugging Face o ModelScope, o añade una carpeta de modelo que ya tengas, como `Edge0-145B-q3k`, y cárgalo para ejecutarlo localmente. En macOS la aplicación ofrece las cuatro carpetas y las ejecuta en Metal; las carpetas NVFP4 mantienen todo el conjunto de expertos en memoria unificada. Para compilar la aplicación desde el código fuente, sigue la guía de [Edge0 Chat](edge0-infer/examples/desktop/README.md).
 
 </details>
 
@@ -353,7 +356,14 @@ Abre **Edge0 Chat** en Windows o macOS (Apple Silicon). En **Models**, descarga 
            "model": "./model-skeleton.gguf", "gpu": false}
 ```
 
-y `--vision` a `"args"`. `strata-vision` no está en este repositorio: `setup.py --setup --vision yes` lo descarga, o compila `tools/vision` en un checkout de Strata. El registro dirá `images on`; envía una imagen con `/image` en el chat o con una parte `image_url` por la API de OpenAI.
+y `--vision` a `"args"`. `strata-vision` viene con el archivo del motor que descarga `setup.py --setup --vision yes`. Su código también está en este repositorio, en `edge0-strata/tools/vision/`: un proyecto CMake aparte que la compilación principal no compila, y se compila con un checkout de llama.cpp en la revisión fijada por el motor (el repositorio no incluye `third_party/llama.cpp`; un árbol donde la CMake principal lo descargó lo tiene en `build/_deps/strata_llamacpp-src`):
+
+```sh
+cmake -S edge0-strata/tools/vision -B build-vision -DLLAMA_DIR=/path/to/llama.cpp
+cmake --build build-vision --target strata-vision
+```
+
+El registro dirá `images on`; envía una imagen con `/image` en el chat o con una parte `image_url` por la API de OpenAI.
 
 </details>
 
@@ -422,7 +432,7 @@ cmake --preset cpu && cmake --build --preset cpu
 ctest --preset cpu -L "L0|L1"
 ```
 
-Flujo: fork → rama de funcionalidad → PR dirigido a `main`. Mantén las pruebas aprobadas y añade pruebas para los comportamientos nuevos.
+Flujo: fork → rama de funcionalidad → PR dirigido a `main`. Mantén las pruebas aprobadas y añade pruebas para los comportamientos nuevos. Acuerda primero en una issue los cambios de comportamiento, agrupa los arreglos relacionados en una sola PR y mantén como máximo dos PR abiertas.
 
 </details>
 

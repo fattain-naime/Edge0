@@ -667,6 +667,13 @@ Buffer Context::wrap(void* p, size_t bytes) {
 #endif
 }
 
+bool Context::set_idle(Buffer& b, bool idle) {
+    if (!b.handle || b.chunks || b.bias) return true;   // only a whole buffer from alloc(): never a wrap or a view
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)b.handle;
+    const MTLPurgeableState was = [x setPurgeableState:(idle ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile)];
+    return was != MTLPurgeableStateEmpty;
+}
+
 void Context::free(Buffer& b) {
 #if defined(STRATA_DS4_RUNTIME)
     // The deferred command buffer is made WITHOUT retained references: a buffer released here while a dispatch that names it
@@ -899,7 +906,7 @@ void Context::flush_runs() {
 #endif
 }
 
-double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, bool barrier_between) {
+double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, bool barrier_between, RunTiming* timing) {
 #if defined(STRATA_DS4_RUNTIME)
     std::lock_guard<std::recursive_mutex> lk_(impl_->mu);
 #endif
@@ -958,6 +965,8 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
         }
         flush_runs();
 #endif
+        using Clock = std::chrono::steady_clock;
+        const auto start = timing ? Clock::now() : Clock::time_point{};
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
@@ -970,8 +979,16 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
                 if (barrier_between) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
         [enc endEncoding];
+        const auto encoded = timing ? Clock::now() : Clock::time_point{};
         [cb commit];
+        const auto committed = timing ? Clock::now() : Clock::time_point{};
         [cb waitUntilCompleted];
+        if (timing) {
+            using Ms = std::chrono::duration<double, std::milli>;
+            timing->encode_ms += Ms(encoded - start).count();
+            timing->commit_ms += Ms(committed - encoded).count();
+            timing->wait_ms += Ms(Clock::now() - committed).count();
+        }
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);

@@ -10,7 +10,7 @@
         "windows",
         "macos"
       ],
-      "bytes": 105400000000,
+      "bytes": 106275760678,
       "files": 93
     },
     {
@@ -20,9 +20,10 @@
       "folder": "Edge0-145B-NVFP4",
       "model_name": "edge0-145b-fp4",
       "platforms": [
-        "windows"
+        "windows",
+        "macos"
       ],
-      "bytes": 112900000000,
+      "bytes": 113778573610,
       "files": 45
     },
     {
@@ -35,7 +36,7 @@
         "windows",
         "macos"
       ],
-      "bytes": 92300000000,
+      "bytes": 93189433095,
       "files": 92
     },
     {
@@ -45,9 +46,10 @@
       "folder": "Edge0-120B-NVFP4",
       "model_name": "edge0-120b-fp4",
       "platforms": [
-        "windows"
+        "windows",
+        "macos"
       ],
-      "bytes": 97600000000,
+      "bytes": 98537318118,
       "files": 44
     }
   ]

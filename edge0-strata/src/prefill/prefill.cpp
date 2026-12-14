@@ -29,7 +29,7 @@
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/core/latent_dense.hpp"   // latent MoE: the per-layer D/U Q8_0 tables, host-side
+#include "strata/core/latent_du_upload.hpp"
 #include "strata/core/latent_share.hpp"   // latent MoE: the session-level device D/U pair, pulled in init
 #include "strata/kernels/latent.hpp"      // latent_plan_rows / latent_u_grouped (the verify soul)
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -52,6 +52,10 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/lat_group_tables.hpp"
 #include "strata/prefill/lat_q3k_fused.hpp"   // M4: STRATA_LAT_FUSED_Q3K
+#if defined(STRATA_USE_HIP)
+#include "strata/prefill/lat_dense_w11.hpp"   // the latent D / U projections on the gfx11 matrix cores
+#include "strata/prefill/lat_q3k_w11.hpp"     // the q3k latent A stage on the gfx11 matrix cores
+#endif
 #include "strata/prefill/moe_fused_q3k.hpp"   // the q3k pack's variant of v5's latent kernel
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -1042,7 +1046,7 @@ struct Prefill::Impl {
     int lat_fmt = 8;   // Q4DU: the dense pack's format (8 Q8_0 / 4 Q4_0)
     std::vector<int32_t> lat_labels;      // [layers * E] group labels, host
     int32_t* lat_labels_dev = nullptr;    // their device copy
-    uint8_t *lat_d_dev = nullptr, *lat_u_dev = nullptr;   // per-layer D then U, layer-major on the device
+    core::LatentDeviceDU latent_du;
     float* xl = nullptr;                  // T * G * ELL floats, the D products
     uint8_t* xlq = nullptr;               // q8_1 rows of xl (T*G rows, ELL/32*36 bytes each)
     float* yl = nullptr;                  // T * K * ELL floats, the down latents (A_dn products)
@@ -1728,33 +1732,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         m.owned.push_back(m.lat_labels_dev);
     }
-    if (m.latent && m.lat_d_dev == nullptr) {   // a session-shared pair when present (latent_share.hpp), else owned below
-        m.lat_d_dev = strata::core::latent_shared_d();
-        m.lat_u_dev = strata::core::latent_shared_u();
-    }
-    if (m.latent && m.lat_d_dev == nullptr) {   // no shared pair: one owned copy, uploaded once per session
-        const uint64_t db = (uint64_t) g.n_layers * m.lat_d.d_bytes();
-        const uint64_t ub = (uint64_t) g.n_layers * m.lat_d.u_bytes();
-        if (cudaMalloc((void**) &m.lat_d_dev, db) != cudaSuccess ||
-            cudaMalloc((void**) &m.lat_u_dev, ub) != cudaSuccess) {
-            const cudaError_t ce = cudaGetLastError();
-            if (m.lat_d_dev) { cudaFree(m.lat_d_dev); m.lat_d_dev = nullptr; }
-            if (m.lat_u_dev) { cudaFree(m.lat_u_dev); m.lat_u_dev = nullptr; }
-            err = "prefill latent: the D/U device buffers could not be had (" +
-                  std::string(ce != cudaSuccess ? cudaGetErrorString(ce) : "ok") + ", bytes=" + std::to_string(db + ub) + ")";
-            return false;
+    if (m.latent && !m.latent_du.d) {
+        m.latent_du = {core::latent_shared_d(), core::latent_shared_u(), 0};
+        if (!m.latent_du.d) {
+            if (!core::upload_latent_du(m.lat_d, 0, g.n_layers, m.latent_du, err)) return false;
+            m.owned.push_back(m.latent_du.d);
+            m.owned.push_back(m.latent_du.u);
         }
-        bool up = true;
-        for (int64_t l = 0; up && l < g.n_layers; ++l) {
-            if (cudaMemcpy(m.lat_d_dev + (size_t) l * m.lat_d.d_bytes(), m.lat_d.d(l), m.lat_d.d_bytes(),
-                           cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaMemcpy(m.lat_u_dev + (size_t) l * m.lat_d.u_bytes(), m.lat_d.u(l), m.lat_d.u_bytes(),
-                           cudaMemcpyHostToDevice) != cudaSuccess)
-                up = false;
-        }
-        m.owned.push_back(m.lat_d_dev);   // pushed only after both mallocs held; the failure path freed them above
-        m.owned.push_back(m.lat_u_dev);
-        if (!up) { err = "prefill latent: the D/U upload failed"; return false; }
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
     const size_t T = (size_t) chunk;
@@ -2410,10 +2394,8 @@ bool Prefill::bind_stage_helper(int64_t T) {
     return true;
 }
 
-void Prefill::set_latent_dev(uint8_t* d, uint8_t* u) {
-    Impl& m = *impl_;
-    m.lat_d_dev = d;
-    m.lat_u_dev = u;
+void Prefill::set_latent_dev(core::LatentDeviceDU du) {
+    impl_->latent_du = du;
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
@@ -4991,14 +4973,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             { int32_t duo[2] = {0, (int32_t) (T * K)}; m.up_ring.h2d(m.lat_n, duo, 8, m.cs); }
                             // STRATA_LATENT_FUSED_DU (on by default, =0 the iq_mmvq/latent_u_grouped path): the D
-                            // and U dense projections on moe_fused.cu's fused dense kernels - the Q8_0 weights on
+                            // and U dense projections on the backend's fused dense kernels - the Q8_0 weights on
                             // the int8 tensor cores, the D stage's products quantized straight to the xl rows'
                             // own q8_1 blocks (the FP32 xl round trip never runs).
                             static const bool lat_du_env = [] {
                                 const char* v = std::getenv("STRATA_LATENT_FUSED_DU");
                                 return v == nullptr || v[0] != '0';
                             }();
+#if defined(STRATA_USE_HIP)
+                            // gfx11 has HIP WMMA kernels for D/U; other HIP devices keep the fallback path.
+                            const bool lat_du = lat_du_env && dense_w11::available(m.lat_fmt);
+#else
                             const bool lat_du = lat_du_env && fused::latent_fused_available();
+#endif
                             // D: each token's 8 group products [T, G*ELL] -> q8_1 rows (xlq)
                             pt.mark(kPfGather, m.cs);
                             strata::kernels::quantize_q8_1_rows(m.mixed, T, (int) N, m.lat_xq, m.cs);
@@ -5007,15 +4994,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // DU kernel that folds 1/s into the xl columns; v5's pack has no scales and keeps
                                 // the original kernel (its signature and its bits are untouched)
                                 const float* lat_inv = strata::kernels::lat_gu_colscale_dev((int) l, (int) ELL);
+#if defined(STRATA_USE_HIP)
+                                // STRATA_LATENT_MMQ consumes the FP32 rows; the native A stage only reads xlq.
+                                static const bool lat_xl_f32 = [] {
+                                    const char* v = std::getenv("STRATA_LATENT_MMQ");
+                                    return v != nullptr && v[0] == '1';
+                                }();
+                                dense_w11::project_d(m.latent_du.d_at(l, m.lat_d), m.lat_xq, T, (int) N,
+                                                     (int) G, ELL, m.xlq, lat_xl_f32 ? m.xl : nullptr, lat_inv, m.cs);
+#else
                                 if (lat_inv)
-                                    fused_q3k::latent_dense_d(m.lat_d_dev + (size_t) l * m.lat_d.d_bytes(), m.lat_xq, T,
+                                    fused_q3k::latent_dense_d(m.latent_du.d_at(l, m.lat_d), m.lat_xq, T,
                                                               (int) N, (int) G, ELL, m.xlq, m.cs, m.lat_fmt, lat_inv);
                                 else
-                                    fused::latent_dense_d(m.lat_d_dev + (size_t) l * m.lat_d.d_bytes(), m.lat_xq, T,
+                                    fused::latent_dense_d(m.latent_du.d_at(l, m.lat_d), m.lat_xq, T,
                                                           (int) N, (int) G, ELL, m.xlq, m.cs, m.lat_fmt);
+#endif
                             } else {
                                 strata::kernels::iq_mmvq(strata::kernels::lat_dense_fmt_to_type(m.lat_fmt),
-                                        m.lat_d_dev + (size_t) l * m.lat_d.d_bytes(), m.lat_xq, m.xl, (int) N,
+                                        m.latent_du.d_at(l, m.lat_d), m.lat_xq, m.xl, (int) N,
                                         (int) (G * ELL), T, m.cs);   // Q4DU: fmt->ggml type (8 Q8_0 / 2 Q4_0)
                                 // Q3_K shared column scales: as in verify.cpp, scale the D stage's x by 1/s once,
                                 // before the quantize below (the prefill's only consumer of the f32 m.xl rows).
@@ -5118,10 +5115,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const char* v = std::getenv("STRATA_LATENT_FUSED_LOG");
                                 return v != nullptr && v[0] == '1';
                             }();
+#if defined(STRATA_USE_HIP)
+                            // HIP: gfx11 has the q3k A-stage kernels below; the NVFP4 fused kernels remain CUDA-only.
+                            const bool lat_fused =
+                                lat_fused_env && !nib_l && lat_fused_q3k_on() && f.gu_type == 11 && f.d_type == 20 &&
+                                m.lat_I == 640 && q3k_w11::available();
+#else
                             const bool lat_fused =
                                 lat_fused_env && !nib_l && fused::latent_fused_available() &&
                                 ((f.gu_type == 40 && f.d_type == 40) ||
                                  (lat_fused_q3k_on() && f.gu_type == 11 && f.d_type == 20 && m.lat_I == 640));
+#endif
                             fused::LatentGeom lat_lg{};
                             size_t lat_h = 0;
                             if (lat_fused) {
@@ -5161,9 +5165,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                  m.grp_d != nullptr && m.bounds_dev != nullptr && !nib_l;
                             // M4: STRATA_LAT_FUSED_Q3K=1 - the q3k pack only (Q3_K gate/up, IQ4_NL down, the 1280 /
                             // 640 latent geometry), and it takes the launches in place of both other paths.
+#if defined(STRATA_USE_HIP)
+                            const bool lat_fused_q3k = false;   // lat_q3k_fused's kernels are CUDA-only
+#else
                             const bool lat_fused_q3k = lat_fused_q3k_on() && f.gu_type == 11 /* GGML_TYPE_Q3_K */ &&
                                                        f.d_type == 20 /* GGML_TYPE_IQ4_NL */ && ELL == 1280 && m.lat_I == 640 &&
                                                        m.lat_hbuf != nullptr && m.lat_gcd != nullptr && !nib_l;
+#endif
                             if (lat_fused_q3k && !nib_l) {
                                 static bool noted = false;
                                 if (!noted) {
@@ -5348,7 +5356,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     for (size_t q = 0; q <= nb2 && q < 17; ++q)
                                         std::fprintf(stderr, "latmmq-bh[%zu]=%d\n", q, bh[q]);
                                 }
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)   // amd-hip port: the HIP shim does not map what this block uses (see the HIP listing below)
                                 {   // latmmq-dev: which device each buffer lives on, and the current one
                                     static bool devsaid = false;
                                     if (!devsaid && std::getenv("STRATA_LATENT_MMQ_TRACE") != nullptr) {
@@ -5377,7 +5385,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                      devof(m.lat_gdst));
                                     }
                                 }
-#endif
+#endif   // !STRATA_GPU_METAL && !STRATA_USE_HIP (amd-hip port)
                                 auto run_p = [&](const mmq::Product& pr) {
                                     static const bool alt = std::getenv("STRATA_LATENT_MMQ_ALTCTX") != nullptr;
                                     static std::unique_ptr<mmq::Context> altctx;
@@ -5933,13 +5941,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                              (int32_t*) m.lat_scratch, (int32_t*) m.lat_scratch + 12,
                                                              (int32_t*) m.lat_scratch + 32, m.cs);
                                 // the grid bound without the counts: every split fits in ceil(n / 64) + G tiles
+#if defined(STRATA_USE_HIP)
+                                dense_w11::project_u(m.latent_du.u_at(l, m.lat_d), m.ylq,
+                                                     (const int32_t*) m.lat_scratch + 32, (const int32_t*) m.lat_scratch,
+                                                     (int) G, ((int64_t) (T * K) + 63) / 64 + G, (int64_t) (T * K),
+                                                     (int) ELL, (int) N, m.Dm, m.cs);
+#else
                                 const int64_t unw = (((int64_t) (T * K) + 63) / 64 + G) * (N >> 8);
-                                fused::latent_dense_u(m.lat_u_dev + (size_t) l * m.lat_d.u_bytes(), m.ylq,
+                                fused::latent_dense_u(m.latent_du.u_at(l, m.lat_d), m.ylq,
                                                       (const int32_t*) m.lat_scratch + 32, (const int32_t*) m.lat_scratch,
                                                       (int) G, unw, (int64_t) (T * K), (int) ELL, (int) N, m.Dm, m.cs,
                                                       m.lat_fmt);
+#endif
                             } else {
-                                strata::kernels::latent_u_grouped(m.lat_u_dev + (size_t) l * m.lat_d.u_bytes(), m.ylq, m.ids_p,
+                                strata::kernels::latent_u_grouped(m.latent_du.u_at(l, m.lat_d), m.ylq, m.ids_p,
                                                  m.lat_labels_dev + (size_t) l * m.lat_E, m.lat_E, (int64_t) (T * K),
                                                  (int) ELL, (int) N, m.Dm, m.cs, m.lat_fmt);
                             }

@@ -27,7 +27,7 @@
 <a href="https://huggingface.co/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-hf-badge.svg" alt="Hugging Face / Edge0-35B-A3B-preview" height="18"></a> <a href="https://huggingface.co/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-hf-badge.svg" alt="Hugging Face / Edge0-8B-A1B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-35B-A3B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-8B-A1B-preview" height="18"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · 中文 · <a href="README_ja.md">日本語</a> · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a></p>
+<p align="center"><a href="README.md">English</a> · 中文 · <a href="README_ja.md">日本語</a> · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a> · <a href="README_ko.md">한국어</a></p>
 
 <p align="center"><a href="#news">动态</a> · <a href="#about">关于</a> · <a href="#models">模型</a> · <a href="#quality">能力评测</a> · <a href="#benchmark">性能测试</a> · <a href="#getting-started">快速开始</a></p>
 
@@ -114,8 +114,8 @@
 
 | 型号 | 已发布检查点 | 推理配置 | 引擎 |
 |---|---|---|---|
-| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K 或 NVFP4 潜空间专家（1792），48 层，512 个专家，K=10 | edge0-strata ✅（Linux 或 Windows，NVIDIA GPU；macOS Apple Silicon，Metal，Q3_K） |
-| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K 或 NVFP4 潜空间专家（1280），48 层，512 个专家，K=10 | edge0-strata ✅（Linux 或 Windows，NVIDIA GPU；macOS Apple Silicon，Metal，Q3_K） |
+| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K 或 NVFP4 潜空间专家（1792），48 层，512 个专家，K=10 | edge0-strata ✅（Linux 或 Windows，NVIDIA GPU；macOS Apple Silicon，Metal） |
+| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K 或 NVFP4 潜空间专家（1280），48 层，512 个专家，K=10 | edge0-strata ✅（Linux 或 Windows，NVIDIA GPU；macOS Apple Silicon，Metal） |
 
 <a name="model-overview--145b-q3_k"></a>
 
@@ -173,7 +173,7 @@ Q3_K · RTX 5090 D 24 GB。预填充使用 16K token 输入。能力分数为模
 
 高亮行对应 Q3_K。点击表格可查看原尺寸图片。
 
-<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Edge0-145B 完整七行速度表：4K 与 16K 预填充、聊天与 agent 解码，涵盖全部实测设备和格式" width="1400"></a>
+<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Edge0-145B 完整八行速度表：4K 与 16K 预填充、聊天与 agent 解码，涵盖全部实测设备和格式" width="1400"></a>
 
 <details>
 <summary>可复制的 145B 速度数据</summary>
@@ -183,6 +183,7 @@ Q3_K · RTX 5090 D 24 GB。预填充使用 16K token 输入。能力分数为模
 | RTX 5090 D 24 GB | Q3_K | 2169.9 | 3554.9 | 99.7 | **121.2** |
 | RTX 5090 D 24 GB | NVFP4 | 1839.6 | 3165.7 | 79.6 | 98.3 |
 | RTX 4090 24 GB | Q3_K | 2042.0 | 3179.4 | 69.9 | 91.7 |
+| RTX 3090 24 GB (community-measured) | Q3_K | 1195.5 | 1481.2 | 48.6 | 52.8 |
 | RTX Spark N1X 60 GiB | Q3_K | 674.0 | 770.3 | 37.7 | 36.7 |
 | RTX Spark N1X 60 GiB | NVFP4 | 821.2 | 922.4 | 40.1 | 46.0 |
 | Apple M2 Ultra (Metal) | Q3_K | 755.6 | 800.3 | 60.9 | 57.0 |
@@ -198,6 +199,8 @@ Q3_K · RTX 5090 D 24 GB。预填充使用 16K token 输入。能力分数为模
 `16 GiB VRAM + 20 GiB RAM` 行仍使用同一张 RTX 5090 D 24 GB，并非另一张显卡。显存通过 `--vram-reserve-mib 8192` 限制，系统内存通过 cgroup（`MemoryMax=20G`，无 swap）限制。启用驻留后，同一张显卡上 **Q3_K**（权重 40.81 GiB）占用 23.14 GiB VRAM + 31.28 GiB RAM，**NVFP4**（47.79 GiB）占用 23.25 GiB VRAM + 38.27 GiB RAM；两处存放的专家集合互不重叠，没有重复计数。
 
 16 GiB VRAM + 20 GiB RAM 是测试时的预算限制，不是最低系统要求。Apple M2 Ultra 行是 Metal 后端的测量结果。
+
+`RTX 3090 24 GB (community-measured)` 行是社区测量结果，使用 RTX 3090 24 GB、Edge0 v0.2.0（`3203c39`）以及默认的 `edge0-infer serve` 参数。来源：[MAJOR//minor, CUDA Recipes 006](https://majorminor.xyz/research/cuda-recipes-006) 与 [原始数据](https://github.com/majorminorlabs/cuda-recipes/tree/main/006-edge0-145b)。
 
 </details>
 
@@ -339,7 +342,7 @@ cd /path/to/Edge0-145B-q3k
 
 ⬇️ **下载：** **[GitHub Releases](https://github.com/Edge0-AI/Edge0/releases)**
 
-在 Windows 或 macOS（Apple Silicon）上打开 **Edge0 Chat**，在 **Models** 中从 Hugging Face 或 ModelScope 下载模型，或添加已有的模型文件夹（如 `Edge0-145B-q3k`），加载后即可本地运行。macOS 上应用只提供并运行 Q3_K 模型。如需从源码构建应用，请参阅 [Edge0 Chat](edge0-infer/examples/desktop/README.md) 指南。
+在 Windows 或 macOS（Apple Silicon）上打开 **Edge0 Chat**，在 **Models** 中从 Hugging Face 或 ModelScope 下载模型，或添加已有的模型文件夹（如 `Edge0-145B-q3k`），加载后即可本地运行。macOS 上应用提供全部四个文件夹，并在 Metal 上运行；NVFP4 文件夹需要把整个专家池放进统一内存。如需从源码构建应用，请参阅 [Edge0 Chat](edge0-infer/examples/desktop/README.md) 指南。
 
 </details>
 
@@ -353,7 +356,14 @@ cd /path/to/Edge0-145B-q3k
            "model": "./model-skeleton.gguf", "gpu": false}
 ```
 
-再在 `"args"` 里加 `--vision`。`strata-vision` 不在本仓库：用 `setup.py --setup --vision yes` 获取，或在 Strata 源码里编译 `tools/vision`。日志出现 `images on` 后即可发图：聊天里用 `/image`，或走 OpenAI 接口的 `image_url`。
+再在 `"args"` 里加 `--vision`。`strata-vision` 由 `setup.py --setup --vision yes` 下载的引擎归档一并提供。它的源码也在这个仓库里，在 `edge0-strata/tools/vision/`：这是一个独立的 CMake 工程，主构建不编译它，编译时要用引擎钉住的那个 llama.cpp 提交（仓库里没有 `third_party/llama.cpp`；由主 CMake 自动拉取的构建树里，它在 `build/_deps/strata_llamacpp-src`）：
+
+```sh
+cmake -S edge0-strata/tools/vision -B build-vision -DLLAMA_DIR=/path/to/llama.cpp
+cmake --build build-vision --target strata-vision
+```
+
+日志出现 `images on` 后即可发图：聊天里用 `/image`，或走 OpenAI 接口的 `image_url`。
 
 </details>
 
@@ -422,7 +432,7 @@ cmake --preset cpu && cmake --build --preset cpu
 ctest --preset cpu -L "L0|L1"
 ```
 
-流程：fork → 功能分支 → 向 `main` 提交 PR。请确保测试通过，并为新行为添加测试。
+流程：fork → 功能分支 → 向 `main` 提交 PR。请确保测试通过，并为新行为添加测试。行为改动请先在 issue 里和维护者对齐；同一区域的相关修复放进一个 PR；每人最多同时打开两个 PR。
 
 </details>
 

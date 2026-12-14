@@ -223,9 +223,11 @@ ANSWER_RESERVE_MIN = 512     # #984: the tokens kept for the answer when a think
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# #728: handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
+# "reasoning_loop_recovery": "wrap" (the default) closes the thinking the way the budget's wrap-up does and lets the
+# model answer, so the request only grows by the closing text; "stop" ends the reply there instead; "recover" (or
+# true) goes on from the same output with the low-effort instruction in place of the xhigh one - that one reads the
+# prompt again, which costs a second prefill of the thinking so far, so it stays opt-in.  false turns the check off.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
@@ -292,6 +294,9 @@ KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet:
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
+# A request with no max tokens, or one that is shortened to the room left, needs at least this much room to answer;
+# with less it is a 400, so that an agent compacts its history instead of getting a reply cut off after a few tokens.
+MIN_ANSWER_ROOM = 2048
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
@@ -412,6 +417,33 @@ class MockEngine:
 
 class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
+
+
+class ContextOverflow(ValueError):
+    """A request that does not fit the context: a 400 that each API answers in its own overflow shape (OpenAI's
+    `context_length_exceeded` code, Anthropic's "prompt is too long").  `prompt` is the prompt's tokens, `limit` the
+    longest prompt this request could have had."""
+
+    def __init__(self, message, prompt, limit):
+        super().__init__(message)
+        self.prompt, self.limit = prompt, limit
+
+
+def invalid_request_body(path, error) -> dict:
+    """The 400 body of a request refused before it ran, in the shape of the API it was sent to: Anthropic's
+    {"type": "error", "error": {...}} for /v1/messages (a context overflow reads "prompt is too long: N tokens > M
+    maximum", what Anthropic answers and its clients compact on), OpenAI's {"error": {...}} otherwise (with the
+    `context_length_exceeded` code for an overflow).  /v1/responses has its own (serve/responses.py)."""
+    message = str(error)
+    overflow = isinstance(error, ContextOverflow)
+    if path.startswith("/v1/messages"):
+        if overflow:
+            message = f"prompt is too long: {error.prompt} tokens > {max(0, error.limit)} maximum; {message}"
+        return {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    body = {"type": "invalid_request_error", "message": message}
+    if overflow:
+        body["code"] = "context_length_exceeded"
+    return {"error": body}
 
 
 class EngineStarting(RuntimeError):
@@ -1289,10 +1321,17 @@ class StrataEngine:
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/Niko1221/Strata/issues with the log.")
-        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+        # #248: a Metal refusal is the engine's last line but starts "mtl:", not "strata"/"ERR": without it a Mac
+        # falls through to the Linux dmesg hint below, which names the wrong cause and the wrong command.
+        last = next((x.strip() for x in reversed(tail.splitlines())
+                     if x.strip().startswith(("strata", "ERR", "mtl:"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
-            return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
-                    "report it at github.com/Niko1221/Strata/issues with the log.")
+            note = f"The engine exited (code {rc}). Its last log line: {last}"
+            if "command buffer failed" in last:           # #248: the Metal limit, not RAM exhaustion
+                note += (" - on macOS that is the Metal memory limit, not the RAM running out: lower --context, set "
+                         "STRATA_METAL_PROMPT_CHUNK=1024 below 96 GB of RAM, or close other GPU programs")
+            return (note + " - if that does not explain it, please report it at "
+                    "github.com/Niko1221/Strata/issues with the log.")
         rt_note = rttime_limit_note() if rc == -9 else ""
         if rt_note:                                       # #3238: the kernel killed it, but not for RAM
             return ("The engine was ended by signal 9. " + rt_note + " If dmesg (sudo dmesg | grep -i -E 'killed "
@@ -3130,6 +3169,18 @@ def card_roles_lines(cfg: dict) -> list[str]:
     return out
 
 
+def config_exe(exe: str, cwd: str | None) -> str:
+    """The engine path a config's "exe" names.  A relative path is the config's cwd's (Windows' CreateProcess resolves
+    "engine/strata.exe" against nothing it is told about, WinError 2).  A bare name such as "strata" with no file of that
+    name in cwd is looked up on PATH, as a shell would: a model folder's launcher puts the engine's directory there."""
+    if os.path.isabs(exe):
+        return exe
+    local = os.path.abspath(os.path.join(cwd or ".", exe))
+    if os.path.exists(local) or os.path.basename(exe) != exe:
+        return local
+    return shutil.which(exe) or local
+
+
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
     (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
@@ -3145,13 +3196,13 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
 
 
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
-    """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
-    the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
-    default) or the engine is too old for it (said once; the prompt stays the default one).  ValueError for a value
+    """#458: the engine arguments for "effort_position": "end" (the default) - the id of "system" as
+    --tail-role-token, so the engine checkpoints in front of the trailing effort turn - or None when the config asks
+    for "start" or the engine is too old for it (said once; the prompt stays at the top).  ValueError for a value
     other than "start" / "end"."""
-    pos = cfg.get("effort_position", "start")
+    pos = cfg.get("effort_position", "end")
     if pos not in ("start", "end"):
-        raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+        raise ValueError(f'"effort_position" must be "start" or "end" (the default), not {pos!r}')
     if pos == "start":
         return None
     try:
@@ -4197,7 +4248,7 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
-        # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
+        # #458 (the config's "effort_position": "end", the default): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
         self.effort_end = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
@@ -4270,7 +4321,7 @@ class Service:
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
-        self.reasoning_loop_recovery = False
+        self.reasoning_loop_recovery = "wrap"
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -5287,26 +5338,35 @@ class Service:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
-        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+        unset = max_new is None or max_new <= 0
+        if (unset or (max_new > room and self.fit_max_tokens)) and room < MIN_ANSWER_ROOM:
+            # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
+            # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
+            self.forget_prompt(encoded_ids)
             if room < 1:
-                # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
-                # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                 f"({ctx}); requests are never truncated")
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", len(ids), ctx - CTX_SLACK - 1)
+            # a max tokens that fits is answered however small the room; one to be filled or shortened needs a
+            # useful answer's room, or the reply is cut off after a few tokens with nothing to tell the client why
+            raise ContextOverflow("request exceeds the context window: "
+                                  f"prompt ({len(ids)} tokens) leaves only {room} tokens to answer in the context "
+                                  f"({ctx}), less than the {MIN_ANSWER_ROOM} an answer needs; requests are never "
+                                  "truncated", len(ids), ctx - CTX_SLACK - MIN_ANSWER_ROOM)
+        if unset:
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                 f"({ctx}); requests are never truncated. Send a smaller "
-                                 f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                 "model's strata-<model>.json to shorten it to the room left (#545)")
-            print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                      f"({ctx}); requests are never truncated. Send a smaller "
+                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                      "model's strata-<model>.json to shorten it to the room left (#545)",
+                                      len(ids), ctx - CTX_SLACK - max_new)
+            print(f"[strata] max_tokens {max_new} shortened to {room}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-            max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+            max_new = room                  # a shorter completion beats a 400 (the default)
         if images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
@@ -5547,6 +5607,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_wrap = False                               # the loop was answered by closing the thinking once
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -5722,7 +5783,8 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if (self.reasoning_loop_recovery and not recovery_count and not loop_wrap
+                                        and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -5730,6 +5792,9 @@ class Service:
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
+                                            break
+                                        if self.reasoning_loop_recovery == "wrap":
+                                            loop_wrap = True     # close the thinking and answer: the budget's wrap-up
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
@@ -5841,6 +5906,30 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if loop_wrap and not cancel.is_set():
+                            # #728: the thinking repeated whole passages.  Close it the way the budget's wrap-up does
+                            # and let the model answer: the prompt grows by the closing text alone, so the engine
+                            # continues from the prefix it already holds - no second prefill of the reasoning.
+                            loop_wrap = False
+                            extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+                            if max_new - n - len(extra) >= 1:
+                                print(f"[strata] the thinking repeated the same passages "
+                                      f"(coverage={repeat_coverage:.3f}) at {n} tokens: closing the thinking and "
+                                      "answering (reasoning_loop_recovery: \"wrap\")", flush=True)
+                                for t in extra:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        if ev.kind in ("content", "tool_start", "tool_call"):
+                                            answered = True
+                                        yield "event", ev
+                                prompt = prompt + seg + extra
+                                finish = "length"
+                                continue
+                            looped = True       # no room left for the closing text: end it here, as "stop" does
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
@@ -7415,7 +7504,8 @@ def make_handler(svc: Service):
             try:
                 self._post()
             except BadBody as e:                              # #893: a malformed or oversized chunked body
-                self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                path = V1_V1_ALIASES.get(self.path.split("?")[0].rstrip("/"), self.path.split("?")[0].rstrip("/"))
+                self._json(e.status, invalid_request_body(path, e))
 
         def _post(self):
             if not self._authorized():
@@ -7551,7 +7641,7 @@ def make_handler(svc: Service):
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    self._json(400, invalid_request_body(path, e))
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except QueueWaitExpired as e:
@@ -7575,9 +7665,9 @@ def make_handler(svc: Service):
                 import traceback
                 print(f"[strata] 400 malformed request ({type(e).__name__}: {e}):\n" + traceback.format_exc(),
                       flush=True)
-                body = {"error": {"type": "invalid_request_error",
-                                  "message": f"the request is malformed ({type(e).__name__}: {e})"}}
-                self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
+                message = f"the request is malformed ({type(e).__name__}: {e})"
+                self._json(400, responses_error_body(message) if path == "/v1/responses"
+                           else invalid_request_body(path, message))
             except EngineDied as e:                          # before the answer started (not streamed)
                 self._json(503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}})
             except EngineStuck as e:                         # an unload or restart that could not end the engine
@@ -8833,16 +8923,18 @@ FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35
                       "deepseek41": "deepseek-v4.1-flash"}
 
 
-# The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
-# run config's `sampling` block says otherwise.  Greedy is only for a request or config that asks for temperature 0.
+# The sampling used when neither the request, the Chat settings nor the run config's `sampling` block says otherwise.
+# Temperature is 1.0 in both states for every family: the instruct 0.7 of the Qwen cards produced shorter, flatter
+# answers than the cards' own thinking setting, and one temperature keeps behaviour the same whichever mode the
+# client ends up in.  Greedy is only for a request or config that asks for temperature 0.
 # min_p 0, repetition_penalty 1 and presence_penalty 0 are the engine's own "off", so they are not listed.
 MODEL_CARD_SAMPLING = {
     # Qwen3.8-Flash-Next (and Gyro, the same base model)
-    "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
-                 "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.0},
+                 "instruct": {"temperature": 1.0, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.0}},
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
-                  "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+                  "instruct": {"temperature": 1.0, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
     # DeepSeek-V4.1-Flash: temperature 1.0, top_p 1.0 for local use (thinking or not), no penalties
     "deepseek41": {"thinking": {"temperature": 1.0, "top_p": 1.0}, "instruct": {"temperature": 1.0, "top_p": 1.0}},
 }
@@ -9248,12 +9340,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         elif len(gpu_list(cfg)) > 1:
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)
-        # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
-        # it is told about (WinError 2), so it is made absolute here
         if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
             exe = _component_exe(cfg["exe"], cfg)
         else:
-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+            exe = config_exe(cfg["exe"], cfg.get("cwd"))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
             apply_ready_timeout(cfg)
@@ -9444,12 +9534,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", "wrap")   # #728: "wrap" (default) | "stop" | "recover" (true) | false
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
-                         f"not {recovery!r}")
+    if recovery is not False and recovery not in ("wrap", "stop", "recover"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"wrap\", \"stop\" or "
+                         f"\"recover\", not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)

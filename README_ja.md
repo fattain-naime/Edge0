@@ -27,7 +27,7 @@
 <a href="https://huggingface.co/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-hf-badge.svg" alt="Hugging Face / Edge0-35B-A3B-preview" height="18"></a> <a href="https://huggingface.co/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-hf-badge.svg" alt="Hugging Face / Edge0-8B-A1B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-35B-A3B-preview"><img src="assets/edge0-release/badges/Edge0-35B-A3B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-35B-A3B-preview" height="18"></a> <a href="https://www.modelscope.cn/models/Edge0/Edge0-8B-A1B-preview"><img src="assets/edge0-release/badges/Edge0-8B-A1B-preview-modelscope-badge.svg" alt="ModelScope / Edge0-8B-A1B-preview" height="18"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README_zh.md">中文</a> · 日本語 · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="README_zh.md">中文</a> · 日本語 · <a href="README_es.md">Español</a> · <a href="README_fr.md">Français</a> · <a href="README_ko.md">한국어</a></p>
 
 <p align="center"><a href="#news">ニュース</a> · <a href="#about">概要</a> · <a href="#models">モデル</a> · <a href="#quality">性能評価</a> · <a href="#benchmark">速度測定</a> · <a href="#getting-started">はじめに</a></p>
 
@@ -114,8 +114,8 @@ NVIDIA GPU と CUDA 13 を備えた Linux または Windows、あるいは Apple
 
 | モデル規模 | 公開チェックポイント | 推論構成 | エンジン |
 |---|---|---|---|
-| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K または NVFP4 の潜在空間エキスパート（1792）、48層、512エキスパート、K=10 | edge0-strata ✅（Linux または Windows、NVIDIA GPU。macOS は Apple Silicon、Metal、Q3_K） |
-| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K または NVFP4 の潜在空間エキスパート（1280）、48層、512エキスパート、K=10 | edge0-strata ✅（Linux または Windows、NVIDIA GPU。macOS は Apple Silicon、Metal、Q3_K） |
+| [`edge0-145b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-145B-q3k`](https://huggingface.co/Edge0/Edge0-145B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-145B-NVFP4) | Q3_K または NVFP4 の潜在空間エキスパート（1792）、48層、512エキスパート、K=10 | edge0-strata ✅（Linux または Windows、NVIDIA GPU。macOS は Apple Silicon、Metal） |
+| [`edge0-120b`](docs/models/edge0-145b.md) | [`Edge0/Edge0-120B-q3k`](https://huggingface.co/Edge0/Edge0-120B-q3k) · [NVFP4](https://huggingface.co/Edge0/Edge0-120B-NVFP4) | Q3_K または NVFP4 の潜在空間エキスパート（1280）、48層、512エキスパート、K=10 | edge0-strata ✅（Linux または Windows、NVIDIA GPU。macOS は Apple Silicon、Metal） |
 
 <a name="model-overview--145b-q3_k"></a>
 
@@ -173,7 +173,7 @@ Q3_K · RTX 5090 D 24 GB。プリフィルは 16K token の入力で測定して
 
 強調表示した行は Q3_K です。表をクリックすると原寸で表示できます。
 
-<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Edge0-145B の全7行の速度表：4K・16K プリフィル、チャット・エージェントデコード、測定した全機器と形式" width="1400"></a>
+<a href="assets/edge0-release/speed-145B.svg"><img src="assets/edge0-release/speed-145B.svg" alt="Edge0-145B の全8行の速度表：4K・16K プリフィル、チャット・エージェントデコード、測定した全機器と形式" width="1400"></a>
 
 <details>
 <summary>コピー可能な 145B 速度データ</summary>
@@ -183,6 +183,7 @@ Q3_K · RTX 5090 D 24 GB。プリフィルは 16K token の入力で測定して
 | RTX 5090 D 24 GB | Q3_K | 2169.9 | 3554.9 | 99.7 | **121.2** |
 | RTX 5090 D 24 GB | NVFP4 | 1839.6 | 3165.7 | 79.6 | 98.3 |
 | RTX 4090 24 GB | Q3_K | 2042.0 | 3179.4 | 69.9 | 91.7 |
+| RTX 3090 24 GB (community-measured) | Q3_K | 1195.5 | 1481.2 | 48.6 | 52.8 |
 | RTX Spark N1X 60 GiB | Q3_K | 674.0 | 770.3 | 37.7 | 36.7 |
 | RTX Spark N1X 60 GiB | NVFP4 | 821.2 | 922.4 | 40.1 | 46.0 |
 | Apple M2 Ultra (Metal) | Q3_K | 755.6 | 800.3 | 60.9 | 57.0 |
@@ -198,6 +199,8 @@ Q3_K · RTX 5090 D 24 GB。プリフィルは 16K token の入力で測定して
 `16 GiB VRAM + 20 GiB RAM` の行も同じ RTX 5090 D 24 GB です（別のカードではありません）。VRAM は `--vram-reserve-mib 8192`、システム RAM は cgroup（`MemoryMax=20G`、スワップなし）で制限しています。常駐を有効にすると、同じカードで **Q3_K**（重み 40.81 GiB）は 23.14 GiB VRAM + 31.28 GiB RAM、**NVFP4**（47.79 GiB）は 23.25 GiB VRAM + 38.27 GiB RAM を使用します。両メモリに置かれるエキスパート集合は重複せず、二重計上していません。
 
 16 GiB VRAM + 20 GiB RAM は測定時の制限であり、最小システム要件ではありません。Apple M2 Ultra の行は Metal での測定結果です。
+
+`RTX 3090 24 GB (community-measured)` の行は、RTX 3090 24 GB上で、Edge0 v0.2.0（`3203c39`）と標準の `edge0-infer serve` 設定を用いたコミュニティ測定です。出典: [MAJOR//minor, CUDA Recipes 006](https://majorminor.xyz/research/cuda-recipes-006) および [生データ](https://github.com/majorminorlabs/cuda-recipes/tree/main/006-edge0-145b)。
 
 </details>
 
@@ -339,7 +342,7 @@ cd /path/to/Edge0-145B-q3k
 
 ⬇️ **ダウンロード：** **[GitHub Releases](https://github.com/Edge0-AI/Edge0/releases)**
 
-Windows または macOS（Apple Silicon）で **Edge0 Chat** を開き、**Models** で Hugging Face または ModelScope からモデルをダウンロードするか、`Edge0-145B-q3k` などの手元のモデルフォルダーを追加して読み込むと、ローカルで実行できます。macOS ではアプリは Q3_K モデルのみを提供・実行します。ソースからアプリをビルドする場合は [Edge0 Chat](edge0-infer/examples/desktop/README.md) ガイドを参照してください。
+Windows または macOS（Apple Silicon）で **Edge0 Chat** を開き、**Models** で Hugging Face または ModelScope からモデルをダウンロードするか、`Edge0-145B-q3k` などの手元のモデルフォルダーを追加して読み込むと、ローカルで実行できます。macOS ではアプリは 4 つのフォルダーすべてを提供し、Metal で実行します。NVFP4 フォルダーはエキスパートプール全体をユニファイドメモリに置きます。ソースからアプリをビルドする場合は [Edge0 Chat](edge0-infer/examples/desktop/README.md) ガイドを参照してください。
 
 </details>
 
@@ -353,7 +356,14 @@ Windows または macOS（Apple Silicon）で **Edge0 Chat** を開き、**Model
            "model": "./model-skeleton.gguf", "gpu": false}
 ```
 
-さらに `"args"` に `--vision` を追加します。`strata-vision` はこのリポジトリーには含まれません。`setup.py --setup --vision yes` で取得するか、Strata のチェックアウトで `tools/vision` をビルドします。ログに `images on` と出たら、チャットで `/image`、または OpenAI API の `image_url` で画像を送れます。
+さらに `"args"` に `--vision` を追加します。`strata-vision` は `setup.py --setup --vision yes` が取得するエンジンのアーカイブに含まれています。ソースもこのリポジトリーの `edge0-strata/tools/vision/` にあります。メインのビルドがコンパイルしない独立した CMake プロジェクトで、エンジンが固定している llama.cpp のコミットのチェックアウトを使ってビルドします（リポジトリーには `third_party/llama.cpp` は含まれていません。メインの CMake に取得させたビルドツリーなら `build/_deps/strata_llamacpp-src` にあります）:
+
+```sh
+cmake -S edge0-strata/tools/vision -B build-vision -DLLAMA_DIR=/path/to/llama.cpp
+cmake --build build-vision --target strata-vision
+```
+
+ログに `images on` と出たら、チャットで `/image`、または OpenAI API の `image_url` で画像を送れます。
 
 </details>
 
@@ -422,7 +432,7 @@ cmake --preset cpu && cmake --build --preset cpu
 ctest --preset cpu -L "L0|L1"
 ```
 
-流れ：fork → 機能ブランチ → `main` 宛てに PR。テストの成功を維持し、新しい動作にはテストを追加してください。
+流れ：fork → 機能ブランチ → `main` 宛てに PR。テストの成功を維持し、新しい動作にはテストを追加してください。動作の変更は先に issue でメンテナーの合意を得てください。同じ領域の関連する修正は 1 つの PR にまとめ、同時に開いている PR は 2 つまでにしてください。
 
 </details>
 

@@ -468,9 +468,9 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request's own `reasoning_budget_tokens` (or llama.cpp's `thinking_budget_tokens`) wins. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
-| `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
+| `reasoning_loop_recovery` | `"wrap"` | `"wrap"` closes the thinking the way the budget's wrap-up does and lets the model answer, `"stop"` ends the reply there, `"recover"` (or `true`) restarts once - a reply whose reasoning repeats whole passages; `false` turns it off. Checked every 512 output tokens, only while the model is thinking. `"recover"` reads the prompt again (a second prefill of the thinking so far) and stays opt-in; `"wrap"` only appends the closing text to the prefix. Either mode can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"end"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. `"start"` keeps it at the top; an engine older than 0.1.39 falls back to `"start"` with a message. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `env_to_user` | off | Moves opencode's `<env>` block (working directory, date) to the first user message so the system turn is the same for every session and the disk prefix cache restores it. |
@@ -537,7 +537,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
 - Sampling defaults, in order of precedence: the request, the web page's shared Chat settings, the config's `sampling` block,
   then the model card. Without a block, thinking requests get temperature 1.0, top_p 0.95, top_k 20, and non-thinking
-  requests get 0.7, 0.8, 20 with presence_penalty 1.5 (Qwen3.6-35B-A3B uses presence_penalty 1.5 in both). Greedy is only for
+  requests get 1.0, 0.8, 20. Edge0 145B and 120B (Qwen3.8-Flash-Next) add presence_penalty 1.0 in both modes;
+  Qwen3.6-35B-A3B keeps 1.5 in both. Greedy is only for
   whoever asks: `temperature: 0` in the request or `"sampling": {"temperature": 0}` in the config. With the default adaptive
   tier a sampled result is not reproducible from run to run. For seed-reproducible output add `--adapt-every 100000`.
 - Sampled drafting is opt-in and not faster in a way that holds up. `STRATA_SPEC_COUPLED=1` (or `--coupled-draft`) and
@@ -708,14 +709,23 @@ the engine (v2 `memory.max` and `memory.high`, v1 `memory.limit_in_bytes`, less 
 `--memory-limit-mib` cap. The startup line `strata generate: memory guard: limit X GiB (source: flag|cgroup|meminfo) ...` names
 the source. It covers parking and session files only, not the startup sizing of the arena, the resident budget or the Windows commit check.
 
-**When the arena does not fit in the RAM that is free (#4051).** The engine checks the RAM before it reads the experts into the
-arena. A memory limit below the arena (a container) stops the start with the numbers. Less free RAM than the arena (an engine
-that was still exiting, another program) is waited for up to 20 s, and the log says so (`STRATA_ARENA_RAM_WAIT_S` changes the
-seconds, `0` loads at once); if it is still short the load goes on with a warning that says how much, never a refusal. Below half
-of the arena the warning adds that the whole PC can stall in memory reclaim, and that a systemd `MemoryHigh=` below the RAM keeps
-one program from taking all of it. The server, before it starts an engine, ends one that an earlier run left behind and now waits up
-to 120 s for it to be gone (it used to wait 10 s): an engine with tens of GB of pinned memory needs longer to give it back, and the
-next one started beside it ran the PC out of RAM (#4051).
+**When the arena does not fit in the RAM that is free (#4051, #301, #308).** The engine checks the RAM before it reads the
+experts into the arena, and a container's limit is a refusal while a bare host's pressure is not: the kernel stops a group rather
+than handing its pages back. Three cases refuse the start, with the numbers:
+
+* the limit is below the arena itself (`the expert arena needs 44.30 GiB but this process's memory limit ... is 40.00 GiB`);
+* the remaining capacity under the limit is below the arena, which is what an earlier run in the same group still holds (#308);
+* the arena fits the limit but leaves less than the 2.50 GiB of recommended serving headroom, so the group would be stopped by
+  the OOM killer part-way through a conversation instead of at the start (#301).
+
+On a bare host less free RAM than the arena (an engine that was still exiting, another program) is waited for up to 20 s, and the
+log says so (`STRATA_ARENA_RAM_WAIT_S` changes the seconds, `0` loads at once); if it is still short the load goes on with a
+warning that says how much, never a refusal, and one that falls short of the headroom alone only warns too. Below half of the
+arena the warning adds that the whole PC can stall in memory reclaim, and that a systemd `MemoryHigh=` below the RAM keeps one
+program from taking all of it. `STRATA_ARENA_HEADROOM_MIB` sets the serving headroom in MiB for both the warning and the refusal;
+`0` loads a cgroup-limited start anyway, for a batch job that never opens a conversation. The server, before it starts an engine,
+ends one that an earlier run left behind and now waits up to 120 s for it to be gone (it used to wait 10 s): an engine with tens of
+GB of pinned memory needs longer to give it back, and the next one started beside it ran the PC out of RAM (#4051).
 
 Snapshots hold running state, checkpoints, used K/V pages and draft-layer K/V. They add host RAM, not VRAM. Oldest parked entries
 are evicted first. A new conversation that starts at a checkpoint inside a parked one (sub-agents that share a system prompt)

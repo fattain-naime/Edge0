@@ -30,26 +30,61 @@ fn trace(message: &str) {
 pub fn trace_line(message: &str) {
     trace(message);
 }
+/// The settings format this build writes (`settings_version`). A file without it was written by 0.3.0 or
+/// earlier and is migrated once when it is read (`Manager::load_settings_unlocked`).
+pub const SETTINGS_VERSION: u32 = 1;
+/// Where the engine comes from: the edge0-infer shipped with this app (no path is stored) or a path the user chose.
+pub const ENGINE_BUILTIN: &str = "builtin";
+pub const ENGINE_CUSTOM: &str = "custom";
+pub const DEFAULT_PORT: u16 = 18082;
+pub const DEFAULT_CONTEXT: u32 = 524288;
+fn default_port() -> Option<u16> {
+    Some(DEFAULT_PORT)
+}
+fn default_context() -> Option<u32> {
+    Some(DEFAULT_CONTEXT)
+}
+fn default_true() -> bool {
+    true
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    /// `builtin` or `custom`.
+    pub engine_source: String,
+    /// The edge0-infer of `custom`; saved only then. `settings` fills in the built-in one for `builtin`, in memory.
     pub executable: String,
     pub assets: Vec<String>,
     pub device: String,
     #[serde(default)]
     pub prefill_device: String,
-    #[serde(default)]
+    #[serde(default = "default_port")]
     pub port: Option<u16>,
+    /// Context length in tokens passed to `serve --context`; `None` keeps the model's own length.
+    #[serde(default = "default_context")]
+    pub context: Option<u32>,
     pub theme: String,
+    /// Interface language: `system` follows the OS, `en` and `ru` pin one. Added after 0.3.x, so it defaults.
+    #[serde(default)]
+    pub language: String,
     pub generation_style: String,
     pub system_prompt: String,
     pub lan_access: bool,
+    /// Keep the inference service running in the background when the window closes or the app exits.
+    #[serde(default = "default_true")]
+    pub keep_running_in_background: bool,
+    /// Preferred model directory to auto-load on startup and highlight as default.
+    #[serde(default)]
+    pub default_model: String,
     /// Last folder chosen in the download dialog. The Settings page does not show it.
     #[serde(default)]
     pub download_directory: String,
     /// Unfinished `<folder>.partial` directories. The Settings page does not show them.
     #[serde(default)]
     pub partial_downloads: Vec<PartialDownload>,
+    /// The format of the file; missing (0) in files written by 0.3.0 and earlier.
+    #[serde(default)]
+    pub settings_version: u32,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PartialDownload {
@@ -59,23 +94,29 @@ pub struct PartialDownload {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            engine_source: ENGINE_BUILTIN.into(),
             executable: String::new(),
             assets: vec![],
             device: platform::default_device().into(),
             prefill_device: String::new(),
-            port: None,
+            port: Some(DEFAULT_PORT),
+            context: Some(DEFAULT_CONTEXT),
             theme: "system".into(),
+            language: "system".into(),
             generation_style: "precise".into(),
             system_prompt: String::new(),
             lan_access: false,
+            keep_running_in_background: true,
+            default_model: String::new(),
             download_directory: String::new(),
             partial_downloads: vec![],
+            settings_version: SETTINGS_VERSION,
         }
     }
 }
 impl Settings {
     fn validate(&self) -> Result<(), String> {
-        const WHERE: &str = "Set it under Settings > Engine > Executable.";
+        const WHERE: &str = "Choose Custom under Settings > Engine and select an edge0-infer executable, or use Built-in.";
         if self.executable.trim().is_empty() {
             return Err(format!("No edge0-infer executable is configured. {WHERE}"));
         }
@@ -88,6 +129,9 @@ impl Settings {
         self.validate_options()
     }
     fn validate_options(&self) -> Result<(), String> {
+        if ![ENGINE_BUILTIN, ENGINE_CUSTOM].contains(&self.engine_source.as_str()) {
+            return Err("Unknown engine source".into());
+        }
         if !["cpu", "metal", "vulkan"].contains(&self.device.as_str())
             || !["", "cpu", "metal", "vulkan"].contains(&self.prefill_device.as_str())
         {
@@ -96,13 +140,29 @@ impl Settings {
         if self.port == Some(0) {
             return Err("Server port must be blank or an integer from 1 to 65535".into());
         }
+        if self
+            .context
+            .is_some_and(|tokens| tokens < 4 * 1024 || tokens % 1024 != 0)
+        {
+            return Err("Context length must be a whole number of K, 4K or more".into());
+        }
         Ok(())
     }
 }
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct PidRecord {
     pid: u32,
     executable: PathBuf,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    model: String,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AttachedService {
+    pub url: String,
+    pub pid: u32,
+    pub model: String,
 }
 #[derive(Serialize)]
 pub struct Inspection {
@@ -118,10 +178,10 @@ pub struct Inspection {
 }
 #[derive(Serialize)]
 pub struct Service {
-    url: String,
-    pid: u32,
+    pub url: String,
+    pub pid: u32,
     /// Set when the model left so little commit memory that the first generations may fail to allocate.
-    memory_warning: Option<String>,
+    pub memory_warning: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CommitMemory {
@@ -193,18 +253,49 @@ pub struct Status {
     running: bool,
     detail: String,
 }
+enum ManagedKind {
+    Owned {
+        child: Child,
+        _lifetime: platform::Lifetime,
+        lines: Arc<Mutex<VecDeque<String>>>,
+        reader_stop: Arc<AtomicBool>,
+        reader: Option<thread::JoinHandle<()>>,
+    },
+    Attached {
+        pid: u32,
+        executable: PathBuf,
+    },
+}
 struct Managed {
     epoch: u64,
-    child: Child,
-    _lifetime: platform::Lifetime,
-    lines: Arc<Mutex<VecDeque<String>>>,
-    reader: Option<thread::JoinHandle<()>>,
+    kind: ManagedKind,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayState {
+    Stopped,
+    Starting,
+    Running,
+}
+struct StartingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> StartingGuard<'a> {
+    fn enter(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 pub struct Manager {
     directory: PathBuf,
     process: Mutex<Option<Managed>>,
     epoch: AtomicU64,
     closing: AtomicBool,
+    detached: AtomicBool,
+    starting: std::sync::atomic::AtomicUsize,
+    last_model: Mutex<Option<String>>,
     start_lock: Mutex<()>,
     settings_lock: Mutex<()>,
     /// The edge0-infer shipped with this app, found once at start-up. Used for this run only and never saved:
@@ -232,9 +323,16 @@ pub fn arguments_for(settings: &Settings, model: &str, delegated: bool) -> Vec<S
     if !delegated {
         args.extend(["--device".into(), settings.device.clone()]);
     }
-    args.extend(["--port".into(), settings.port.unwrap_or(0).to_string()]);
+    args.extend([
+        "--port".into(),
+        settings.port.unwrap_or(DEFAULT_PORT).to_string(),
+    ]);
     if !delegated && !settings.prefill_device.is_empty() {
         args.extend(["--prefill-device".into(), settings.prefill_device.clone()]);
+    }
+    // Both kinds of model take it: a delegated one passes it on as its engine's maximum context.
+    if let Some(tokens) = settings.context {
+        args.extend(["--context".into(), tokens.to_string()]);
     }
     args
 }
@@ -328,6 +426,9 @@ impl Manager {
             process: Mutex::new(None),
             epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            starting: std::sync::atomic::AtomicUsize::new(0),
+            last_model: Mutex::new(None),
             start_lock: Mutex::new(()),
             settings_lock: Mutex::new(()),
             delegated: Mutex::new(BTreeMap::new()),
@@ -340,29 +441,62 @@ impl Manager {
     pub(crate) fn record_path(&self) -> PathBuf {
         self.directory.join("serve-pid.json")
     }
+    /// Reads `settings.json`. A file without `settings_version` was written by 0.3.0 or earlier, whose
+    /// `executable` may be a path an older app found by itself (an older package's edge0-infer): it is migrated
+    /// once, whatever the path is - `executable` cleared, the engine source set to Built-in, the version written -
+    /// and the file as it was is kept beside it as `settings.json.before-engine-source`.
     fn load_settings_unlocked(&self) -> Result<Settings, String> {
         let path = self.directory.join("settings.json");
-        if path.exists() {
-            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("Cannot read settings: {e}"))
-        } else {
-            Ok(Settings::default())
+        if !path.exists() {
+            return Ok(Settings::default());
         }
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let mut settings: Settings =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read settings: {e}"))?;
+        if settings.settings_version < SETTINGS_VERSION {
+            fs::write(
+                self.directory.join("settings.json.before-engine-source"),
+                &bytes,
+            )
+            .map_err(|e| format!("Cannot keep the old settings: {e}"))?;
+            settings.executable.clear();
+            settings.engine_source = ENGINE_BUILTIN.into();
+            settings.settings_version = SETTINGS_VERSION;
+            self.store_settings_unlocked(&settings)?;
+            trace("settings: migrated a file without settings_version to the built-in engine");
+        }
+        if settings.port.is_none() {
+            settings.port = Some(DEFAULT_PORT);
+        }
+        Ok(settings)
     }
     fn store_settings_unlocked(&self, settings: &Settings) -> Result<(), String> {
         write_json(&self.directory.join("settings.json"), settings)
     }
-    /// No executable chosen, or the chosen file is gone: use the edge0-infer that the release package ships
-    /// with this app, in memory only. Without a bundled one the setting is left as it is, so validation
-    /// reports it.
+    /// Built-in: the edge0-infer that the release package ships with this app, in memory only (never saved).
+    /// Without one (a development build) `executable` is left empty and `resolve` reports it. Custom: as saved.
     fn fill_executable(&self, settings: &mut Settings) {
-        let usable =
-            !settings.executable.trim().is_empty() && Path::new(&settings.executable).is_file();
-        if !usable {
-            if let Some(found) = &self.bundled {
-                settings.executable = found.clone();
+        if settings.engine_source != ENGINE_CUSTOM {
+            settings.executable = self.bundled.clone().unwrap_or_default();
+        }
+    }
+    /// The settings to start or inspect with: the engine of their source, checked.
+    fn resolve(&self, settings: &Settings) -> Result<Settings, String> {
+        let mut resolved = settings.clone();
+        if resolved.engine_source != ENGINE_CUSTOM {
+            match &self.bundled {
+                Some(found) => resolved.executable = found.clone(),
+                None => {
+                    return Err(
+                        "This build of the app has no built-in edge0-infer. Choose Custom under \
+                                Settings > Engine and select an edge0-infer executable."
+                            .into(),
+                    )
+                }
             }
         }
+        resolved.validate()?;
+        Ok(resolved)
     }
     pub fn settings(&self) -> Result<Settings, String> {
         let _guard = self.settings_lock.lock().map_err(|e| e.to_string())?;
@@ -378,6 +512,9 @@ impl Manager {
             self.store_settings_unlocked(&settings)?;
         }
         self.fill_executable(&mut settings);
+        if settings.port.is_none() {
+            settings.port = Some(DEFAULT_PORT);
+        }
         Ok(settings)
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
@@ -388,23 +525,19 @@ impl Manager {
         // updated these fields. Keep the on-disk download bookkeeping.
         settings.download_directory = existing.download_directory.clone();
         settings.partial_downloads = existing.partial_downloads.clone();
-        // The page saves back the whole object `settings` returned, so `executable` may be the path filled in
-        // for this run only. Unless the page changed it, keep the value in the file: the bundled path is never
-        // written, and a chosen path that is missing for now (an unplugged drive) stays for when it comes back.
-        let mut filled = existing.clone();
-        self.fill_executable(&mut filled);
-        // The bundled path counts as unchanged even when the chosen file has come back since the page loaded it.
-        let unchanged = settings.executable == existing.executable
-            || settings.executable == filled.executable
-            || self.bundled.as_deref() == Some(settings.executable.as_str());
-        if unchanged {
-            settings.executable = existing.executable.clone();
-        }
+        settings.settings_version = SETTINGS_VERSION;
         settings.validate_options()?;
-        // A kept value that this run replaces with the bundled engine is not checked again.
-        let replaced_for_this_run = unchanged && filled.executable != existing.executable;
-        if !settings.executable.is_empty() && !replaced_for_this_run {
-            settings.validate()?;
+        // Only Custom stores a path. Built-in stores none (the page holds the path `settings` filled in for this
+        // run). A Custom path that is unchanged stays even when it is missing for now (an unplugged drive); a new
+        // one must exist.
+        if settings.engine_source == ENGINE_CUSTOM {
+            let unchanged = existing.engine_source == ENGINE_CUSTOM
+                && settings.executable == existing.executable;
+            if !settings.executable.is_empty() && !unchanged {
+                settings.validate()?;
+            }
+        } else {
+            settings.executable.clear();
         }
         if !["system", "light", "dark"].contains(&settings.theme.as_str())
             || !["precise", "balanced", "creative"].contains(&settings.generation_style.as_str())
@@ -505,7 +638,7 @@ impl Manager {
         Ok(())
     }
     pub fn inspect(&self, settings: &Settings) -> Result<Vec<Inspection>, String> {
-        settings.validate()?;
+        let settings = &self.resolve(settings)?;
         let executable = Path::new(&settings.executable)
             .canonicalize()
             .map_err(|e| e.to_string())?;
@@ -628,7 +761,11 @@ impl Manager {
         if self.closing.load(Ordering::SeqCst) {
             return Err("The application is shutting down".into());
         }
-        settings.validate().map_err(|e| {
+        let _starting_guard = StartingGuard::enter(&self.starting);
+        if let Ok(mut last) = self.last_model.lock() {
+            *last = Some(model.to_string());
+        }
+        let settings = &self.resolve(settings).map_err(|e| {
             trace(&format!("validate failed: {e}"));
             e
         })?;
@@ -701,7 +838,7 @@ impl Manager {
             if let Some(mib) = reserve.filter(|mib| *mib > 0) {
                 args.extend(reserve_arguments(mib));
             }
-            let (url, pid) = self.launch(epoch, settings, &executable, args)?;
+            let (url, pid) = self.launch(epoch, settings, &executable, model, args)?;
             let memory = self.settle_memory(epoch)?;
             if let (Some(memory), Some((before, before_mib))) = (memory, previous) {
                 let added = u64::from(reserve.unwrap_or(0).saturating_sub(before_mib)) << 20;
@@ -743,6 +880,7 @@ impl Manager {
         epoch: u64,
         settings: &Settings,
         executable: &Path,
+        model: &str,
         args: Vec<String>,
     ) -> Result<(String, u32), String> {
         self.stop_process(None).map_err(|e| {
@@ -759,12 +897,23 @@ impl Manager {
                 return Err("Enable network access with an API token first".into());
             }
         }
+        // Redirect stderr to a log file instead of a pipe so that detaching on app exit never
+        // causes SIGPIPE in the background edge0-infer process.
+        let log_path = self.directory.join("serve.log");
+        let log_writer = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map_err(|e| format!("Cannot open service log {}: {e}", log_path.display()))?;
+        let log_reader = fs::File::open(&log_path)
+            .map_err(|e| format!("Cannot read service log {}: {e}", log_path.display()))?;
         trace(&format!("spawning: {} {:?}", executable.display(), args));
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(log_writer));
         platform::configure(&mut command).map_err(|e| {
             trace(&format!("platform::configure failed: {e}"));
             e
@@ -790,6 +939,8 @@ impl Manager {
         let record = PidRecord {
             pid,
             executable: executable.to_path_buf(),
+            url: String::new(),
+            model: model.to_owned(),
         };
         if let Err(e) = write_json(&self.record_path(), &record) {
             trace(&format!(
@@ -801,24 +952,32 @@ impl Manager {
             return Err(e);
         }
         trace("pid record written");
-        let stderr = match child.stderr.take() {
-            Some(stderr) => stderr,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(self.record_path());
-                return Err("Cannot read service stderr".into());
-            }
-        };
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let reader_lines = lines.clone();
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = reader_stop.clone();
         let reader = thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Ok(mut lines) = reader_lines.lock() {
-                    if lines.len() >= 40 {
-                        lines.pop_front();
+            let mut buf_reader = BufReader::new(log_reader);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match buf_reader.read_line(&mut line) {
+                    Ok(0) => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
                     }
-                    lines.push_back(line.chars().take(4000).collect());
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if let Ok(mut lines) = reader_lines.lock() {
+                            if lines.len() >= 40 {
+                                lines.pop_front();
+                            }
+                            lines.push_back(trimmed.chars().take(4000).collect());
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
         });
@@ -829,10 +988,13 @@ impl Manager {
         }
         *publication = Some(Managed {
             epoch,
-            child,
-            _lifetime: lifetime,
-            lines: lines.clone(),
-            reader: Some(reader),
+            kind: ManagedKind::Owned {
+                child,
+                _lifetime: lifetime,
+                lines: lines.clone(),
+                reader_stop,
+                reader: Some(reader),
+            },
         });
         drop(publication);
         let deadline = Instant::now() + Duration::from_secs(600);
@@ -855,6 +1017,13 @@ impl Manager {
                 .iter()
                 .find_map(|line| ready_url(line));
             if let Some(url) = url {
+                let ready_record = PidRecord {
+                    pid,
+                    executable: executable.to_path_buf(),
+                    url: url.clone(),
+                    model: model.to_owned(),
+                };
+                let _ = write_json(&self.record_path(), &ready_record);
                 return Ok((url, pid));
             }
             if Instant::now() >= deadline {
@@ -918,43 +1087,191 @@ impl Manager {
         ));
         Ok(Some(last))
     }
+    /// Re-attaches to a still-running service recorded by a previous session of this app,
+    /// without interrupting it. Returns `None` if no live service matches `serve-pid.json`.
+    pub fn attach(&self) -> Result<Option<AttachedService>, String> {
+        let mut current = self.process.lock().map_err(|e| e.to_string())?;
+        if current.is_some() {
+            return Ok(None);
+        }
+        let path = self.record_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let record: PidRecord = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                return Ok(None);
+            }
+        };
+        if record.url.is_empty() || !record_matches(&record, platform::executable(record.pid)) {
+            if !record_matches(&record, platform::executable(record.pid)) {
+                let _ = fs::remove_file(&path);
+            }
+            return Ok(None);
+        }
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        *current = Some(Managed {
+            epoch,
+            kind: ManagedKind::Attached {
+                pid: record.pid,
+                executable: record.executable.clone(),
+            },
+        });
+        if let Ok(mut last) = self.last_model.lock() {
+            *last = Some(record.model.clone());
+        }
+        Ok(Some(AttachedService {
+            url: record.url,
+            pid: record.pid,
+            model: record.model,
+        }))
+    }
+    pub fn keep_running_in_background(&self) -> bool {
+        let Ok(_guard) = self.settings_lock.lock() else {
+            return true;
+        };
+        self.load_settings_unlocked()
+            .map(|s| s.keep_running_in_background)
+            .unwrap_or(true)
+    }
+    /// Detaches the running service on app exit so it keeps serving in the background
+    /// and can be re-attached on the next launch.
+    pub fn detach(&self) {
+        self.detached.store(true, Ordering::SeqCst);
+        self.begin_shutdown();
+        if let Ok(mut current) = self.process.lock() {
+            if let Some(Managed {
+                kind:
+                    ManagedKind::Owned {
+                        reader_stop,
+                        mut reader,
+                        ..
+                    },
+                ..
+            }) = current.take()
+            {
+                reader_stop.store(true, Ordering::Relaxed);
+                if let Some(handle) = reader.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+    pub fn active_model_name(&self) -> Option<String> {
+        let model = self.last_model.lock().ok()?.clone()?;
+        Path::new(&model)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .or(Some(model))
+    }
+    pub fn resolved_default_model(&self) -> Option<String> {
+        let s = self.settings().ok()?;
+        if !s.default_model.trim().is_empty()
+            && s.assets.iter().any(|a| a == &s.default_model)
+        {
+            return Some(s.default_model);
+        }
+        if let Some(found) = s
+            .assets
+            .iter()
+            .find(|a| a.to_ascii_lowercase().contains("edge0-145b-nvfp4"))
+        {
+            return Some(found.clone());
+        }
+        s.assets.first().cloned()
+    }
+    pub fn configured_models(&self) -> Vec<String> {
+        let mut models = self.settings().map(|s| s.assets).unwrap_or_default();
+        if let Some(def) = self.resolved_default_model() {
+            if let Some(pos) = models.iter().position(|m| m == &def) {
+                let item = models.remove(pos);
+                models.insert(0, item);
+            }
+        }
+        models
+    }
+    pub fn tray_state(&self) -> TrayState {
+        if self.starting.load(Ordering::SeqCst) > 0 {
+            return TrayState::Starting;
+        }
+        if self.status().running {
+            TrayState::Running
+        } else {
+            TrayState::Stopped
+        }
+    }
     pub fn status(&self) -> Status {
-        let Ok(mut process) = self.process.lock() else {
+        let Ok(mut slot) = self.process.lock() else {
             return Status {
                 running: false,
                 detail: "Service state lock failed".into(),
             };
         };
-        let Some(process) = process.as_mut() else {
+        let Some(process) = slot.as_mut() else {
             return Status {
                 running: false,
                 detail: String::new(),
             };
         };
-        let exit = process.child.try_wait();
-        if !matches!(exit, Ok(None)) {
-            if let Some(reader) = process.reader.take() {
-                let _ = reader.join();
+        match &mut process.kind {
+            ManagedKind::Owned {
+                child,
+                lines,
+                reader_stop,
+                reader,
+                ..
+            } => {
+                let exit = child.try_wait();
+                if !matches!(exit, Ok(None)) {
+                    reader_stop.store(true, Ordering::Relaxed);
+                    if let Some(handle) = reader.take() {
+                        let _ = handle.join();
+                    }
+                }
+                let detail = lines
+                    .lock()
+                    .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
+                match exit {
+                    Ok(None) => Status {
+                        running: true,
+                        detail,
+                    },
+                    Ok(Some(code)) => Status {
+                        running: false,
+                        detail: format!("{code}\n{detail}"),
+                    },
+                    Err(e) => Status {
+                        running: false,
+                        detail: format!("{e}\n{detail}"),
+                    },
+                }
             }
-        }
-        let detail = process
-            .lines
-            .lock()
-            .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
-        match exit {
-            Ok(None) => Status {
-                running: true,
-                detail,
-            },
-            Ok(Some(code)) => Status {
-                running: false,
-                detail: format!("{code}\n{detail}"),
-            },
-            Err(e) => Status {
-                running: false,
-                detail: format!("{e}\n{detail}"),
-            },
+            ManagedKind::Attached { pid, executable } => {
+                let record = PidRecord {
+                    pid: *pid,
+                    executable: executable.clone(),
+                    url: String::new(),
+                    model: String::new(),
+                };
+                if record_matches(&record, platform::executable(*pid)) {
+                    Status {
+                        running: true,
+                        detail: String::new(),
+                    }
+                } else {
+                    *slot = None;
+                    let _ = fs::remove_file(self.record_path());
+                    Status {
+                        running: false,
+                        detail: String::new(),
+                    }
+                }
+            }
         }
     }
     // This permanent gate is separate from Stop: a queued IPC task must never
@@ -977,8 +1294,42 @@ impl Manager {
         if expected_epoch.is_some_and(|epoch| current.as_ref().is_none_or(|p| p.epoch != epoch)) {
             return Ok(());
         }
-        if let Some(mut process) = current.take() {
-            end_child(&mut process.child, STOP_GRACE)?;
+        if let Some(process) = current.take() {
+            match process.kind {
+                ManagedKind::Owned {
+                    mut child,
+                    reader_stop,
+                    mut reader,
+                    ..
+                } => {
+                    let result = end_child(&mut child, STOP_GRACE);
+                    reader_stop.store(true, Ordering::Relaxed);
+                    if let Some(handle) = reader.take() {
+                        let _ = handle.join();
+                    }
+                    result?;
+                }
+                ManagedKind::Attached { pid, executable } => {
+                    let record = PidRecord {
+                        pid,
+                        executable,
+                        url: String::new(),
+                        model: String::new(),
+                    };
+                    if record_matches(&record, platform::executable(pid)) {
+                        let _ = platform::graceful(pid);
+                        let deadline = Instant::now() + STOP_GRACE;
+                        while record_matches(&record, platform::executable(pid))
+                            && Instant::now() < deadline
+                        {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        if record_matches(&record, platform::executable(pid)) {
+                            platform::force(pid);
+                        }
+                    }
+                }
+            }
         }
         if self.record_path().exists() {
             fs::remove_file(self.record_path()).map_err(|e| e.to_string())?;
@@ -1012,7 +1363,9 @@ fn end_child(child: &mut Child, grace: Duration) -> Result<Ending, String> {
 }
 impl Drop for Manager {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if !self.detached.load(Ordering::SeqCst) {
+            let _ = self.shutdown();
+        }
     }
 }
 /// The edge0-infer that a release package ships with this app, given `app_dir`, the directory of this app's
@@ -1217,6 +1570,7 @@ mod tests {
             device: "cpu".into(),
             prefill_device: "vulkan".into(),
             port: None,
+            context: None,
             ..Settings::default()
         };
         assert_eq!(
@@ -1228,7 +1582,7 @@ mod tests {
                 "--device",
                 "cpu",
                 "--port",
-                "0",
+                "18082",
                 "--prefill-device",
                 "vulkan"
             ]
@@ -1243,6 +1597,8 @@ mod tests {
         let record = PidRecord {
             pid: std::process::id(),
             executable: exe.clone(),
+            url: String::new(),
+            model: String::new(),
         };
         write_json(&file, &record).unwrap();
         let loaded: PidRecord = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
@@ -1256,6 +1612,8 @@ mod tests {
             &PidRecord {
                 pid: std::process::id(),
                 executable: dir.clone(),
+                url: String::new(),
+                model: String::new(),
             },
         )
         .unwrap();
@@ -1284,6 +1642,7 @@ mod tests {
             assert!(status.success());
             let manager = Arc::new(Manager::new(directory.join("config")).unwrap());
             let settings = Settings {
+                engine_source: ENGINE_CUSTOM.into(),
                 executable: executable.to_string_lossy().into(),
                 assets: ["ready", "second", "pending", "error", "missing"]
                     .map(str::to_string)
@@ -1291,6 +1650,7 @@ mod tests {
                 device: "cpu".into(),
                 prefill_device: String::new(),
                 port: None,
+                context: None,
                 ..Settings::default()
             };
             Self {
@@ -1549,7 +1909,7 @@ mod tests {
         fixture.manager.stop().unwrap();
         assert_eq!(
             arguments_for(&fixture.settings, &big_path, true),
-            ["serve", "--model", big_path.as_str(), "--port", "0"]
+            ["serve", "--model", big_path.as_str(), "--port", "18082"]
         );
         let native_args = arguments_for(&fixture.settings, &native.to_string_lossy(), false);
         assert!(
@@ -1627,6 +1987,8 @@ mod tests {
             &PidRecord {
                 pid: child.id(),
                 executable: PathBuf::from(&fixture.settings.executable),
+                url: String::new(),
+                model: String::new(),
             },
         )
         .unwrap();
@@ -1653,6 +2015,8 @@ mod tests {
             &PidRecord {
                 pid: old_pid,
                 executable: PathBuf::from(&fixture.settings.executable),
+                url: String::new(),
+                model: String::new(),
             },
         )
         .unwrap();
@@ -1692,10 +2056,14 @@ mod tests {
         let initial = PidRecord {
             pid: std::process::id(),
             executable: fixture.directory.clone(),
+            url: String::new(),
+            model: String::new(),
         };
         let replacement = PidRecord {
             pid: 0,
             executable: std::env::current_exe().unwrap(),
+            url: String::new(),
+            model: String::new(),
         };
         write_json(&fixture.manager.record_path(), &initial).unwrap();
         let gate = Arc::new(PublicationGate {
@@ -1835,119 +2203,158 @@ mod tests {
     fn settings_on_disk(manager: &Manager) -> Vec<u8> {
         fs::read(manager.directory.join("settings.json")).unwrap()
     }
+    fn disk(manager: &Manager) -> Settings {
+        serde_json::from_slice(&settings_on_disk(manager)).unwrap()
+    }
+    /// A settings.json as 0.3.0 and earlier wrote it: no `settings_version`, no `engine_source`.
+    fn write_old_settings(manager: &Manager, executable: &str) {
+        let mut value = serde_json::to_value(Settings {
+            executable: executable.into(),
+            theme: "dark".into(),
+            ..Settings::default()
+        })
+        .unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("settings_version");
+        object.remove("engine_source");
+        fs::write(
+            manager.directory.join("settings.json"),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+    }
     #[test]
-    fn the_bundled_executable_is_used_but_never_saved() {
+    fn old_settings_are_migrated_once_to_the_built_in_engine() {
         let root = directory();
         let (manager, bundled) = bundled_manager(&root, true);
+        // An older package's edge0-infer that still exists: the path is not looked at.
+        let old = root.join("old-package").join("edge0-infer");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"").unwrap();
+        write_old_settings(&manager, &old.to_string_lossy());
+        let before = settings_on_disk(&manager);
         let loaded = manager.settings().unwrap();
+        assert_eq!(loaded.engine_source, ENGINE_BUILTIN);
         assert_eq!(Some(loaded.executable.clone()), bundled);
-        // The page saves back the whole object it loaded.
-        manager.save_settings(&loaded).unwrap();
-        let disk: Settings = serde_json::from_slice(&settings_on_disk(&manager)).unwrap();
-        assert!(disk.executable.is_empty());
-        assert_eq!(Some(manager.settings().unwrap().executable), bundled);
-        // A path the user chose is kept.
+        let migrated = disk(&manager);
+        assert!(migrated.executable.is_empty());
+        assert_eq!(migrated.engine_source, ENGINE_BUILTIN);
+        assert_eq!(migrated.settings_version, SETTINGS_VERSION);
+        assert_eq!(migrated.theme, "dark");
+        assert_eq!(
+            fs::read(manager.directory.join("settings.json.before-engine-source")).unwrap(),
+            before
+        );
+        // The engine that starts is the bundled one.
+        assert_eq!(
+            manager.resolve(&loaded).unwrap().executable,
+            bundled.clone().unwrap()
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn settings_with_the_version_are_not_migrated_again() {
+        let root = directory();
+        let (manager, _) = bundled_manager(&root, true);
         let chosen = root.join("chosen-edge0-infer");
         fs::write(&chosen, b"").unwrap();
-        let mut custom = loaded.clone();
+        let custom = Settings {
+            engine_source: ENGINE_CUSTOM.into(),
+            executable: chosen.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        manager.save_settings(&custom).unwrap();
+        let saved = settings_on_disk(&manager);
+        assert_eq!(manager.settings().unwrap().executable, custom.executable);
+        assert_eq!(settings_on_disk(&manager), saved);
+        assert!(!manager
+            .directory
+            .join("settings.json.before-engine-source")
+            .exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn custom_is_saved_used_and_kept_while_missing() {
+        let root = directory();
+        let (manager, bundled) = bundled_manager(&root, true);
+        let chosen = root.join("unplugged").join("edge0-infer");
+        fs::create_dir_all(chosen.parent().unwrap()).unwrap();
+        fs::write(&chosen, b"").unwrap();
+        let mut custom = manager.settings().unwrap();
+        custom.engine_source = ENGINE_CUSTOM.into();
         custom.executable = chosen.to_string_lossy().into_owned();
         manager.save_settings(&custom).unwrap();
-        let disk: Settings = serde_json::from_slice(&settings_on_disk(&manager)).unwrap();
-        assert_eq!(disk.executable, custom.executable);
-        assert_eq!(manager.settings().unwrap().executable, custom.executable);
-        fs::remove_dir_all(&root).unwrap();
-    }
-    #[test]
-    fn a_missing_saved_executable_falls_back_to_the_bundled_one_without_rewriting_settings() {
-        let root = directory();
-        let (manager, bundled) = bundled_manager(&root, true);
-        let gone = root.join("moved-away").join("edge0-infer");
-        let saved = Settings {
-            executable: gone.to_string_lossy().into_owned(),
-            ..Settings::default()
-        };
-        write_json(&manager.directory.join("settings.json"), &saved).unwrap();
-        let before = settings_on_disk(&manager);
-        assert_eq!(Some(manager.settings().unwrap().executable), bundled);
-        assert_eq!(settings_on_disk(&manager), before);
-        fs::remove_dir_all(&root).unwrap();
-    }
-    #[test]
-    fn saving_other_settings_keeps_a_missing_chosen_executable() {
-        let root = directory();
-        let (manager, bundled) = bundled_manager(&root, true);
-        let gone = root.join("unplugged").join("edge0-infer");
-        let saved = Settings {
-            executable: gone.to_string_lossy().into_owned(),
-            ..Settings::default()
-        };
-        write_json(&manager.directory.join("settings.json"), &saved).unwrap();
-        // The page holds what `settings` returned (the bundled path), or a copy from before the path went missing.
-        for held in [
-            manager.settings().unwrap(),
-            Settings {
-                theme: "light".into(),
-                ..saved.clone()
-            },
-        ] {
-            assert!(
-                held.executable == saved.executable || Some(&held.executable) == bundled.as_ref()
-            );
-            let mut changed = held;
-            changed.theme = "dark".into();
-            manager.save_settings(&changed).unwrap();
-            let disk: Settings = serde_json::from_slice(&settings_on_disk(&manager)).unwrap();
-            assert_eq!(disk.executable, saved.executable);
-            assert_eq!(disk.theme, "dark");
-            assert_eq!(Some(manager.settings().unwrap().executable), bundled);
-        }
-        // The page loaded the bundled path while the file was missing; the file comes back before it saves.
+        assert_eq!(disk(&manager).executable, custom.executable);
+        assert_eq!(disk(&manager).engine_source, ENGINE_CUSTOM);
+        assert_eq!(
+            manager.resolve(&custom).unwrap().executable,
+            custom.executable
+        );
+        // The file goes away for now: the path stays, it is reported, and the bundled engine is not used instead.
+        fs::remove_file(&chosen).unwrap();
         let held = manager.settings().unwrap();
-        assert_eq!(Some(&held.executable), bundled.as_ref());
-        fs::create_dir_all(gone.parent().unwrap()).unwrap();
-        fs::write(&gone, b"").unwrap();
+        assert_eq!(held.executable, custom.executable);
+        assert_ne!(Some(&held.executable), bundled.as_ref());
+        let message = manager.resolve(&held).unwrap_err();
+        assert!(message.contains("moved or deleted"), "{message}");
         let mut changed = held;
         changed.theme = "light".into();
         manager.save_settings(&changed).unwrap();
-        let disk: Settings = serde_json::from_slice(&settings_on_disk(&manager)).unwrap();
-        assert_eq!(disk.executable, saved.executable);
-        assert_eq!(disk.theme, "light");
-        // Once the file is back it is used again.
-        assert_eq!(manager.settings().unwrap().executable, saved.executable);
-        // Clearing the field on the page does clear it.
-        let mut cleared = manager.settings().unwrap();
-        cleared.executable.clear();
-        manager.save_settings(&cleared).unwrap();
-        let disk: Settings = serde_json::from_slice(&settings_on_disk(&manager)).unwrap();
-        assert!(disk.executable.is_empty());
+        assert_eq!(disk(&manager).executable, custom.executable);
+        assert_eq!(disk(&manager).theme, "light");
+        // A new path must exist.
+        let mut other = changed.clone();
+        other.executable = root.join("absent").to_string_lossy().into_owned();
+        assert!(manager
+            .save_settings(&other)
+            .unwrap_err()
+            .contains("edge0-infer executable was not found"));
         fs::remove_dir_all(&root).unwrap();
     }
     #[test]
-    fn without_a_bundled_executable_a_missing_one_is_still_reported() {
+    fn built_in_saves_no_path() {
+        let root = directory();
+        let (manager, bundled) = bundled_manager(&root, true);
+        let loaded = manager.settings().unwrap();
+        assert_eq!(loaded.engine_source, ENGINE_BUILTIN);
+        assert_eq!(Some(loaded.executable.clone()), bundled);
+        // The page saves back the whole object it loaded, the filled-in path included.
+        manager.save_settings(&loaded).unwrap();
+        assert!(disk(&manager).executable.is_empty());
+        // Back from Custom to Built-in: the chosen path is dropped.
+        let chosen = root.join("chosen-edge0-infer");
+        fs::write(&chosen, b"").unwrap();
+        let mut custom = loaded.clone();
+        custom.engine_source = ENGINE_CUSTOM.into();
+        custom.executable = chosen.to_string_lossy().into_owned();
+        manager.save_settings(&custom).unwrap();
+        let mut back = manager.settings().unwrap();
+        back.engine_source = ENGINE_BUILTIN.into();
+        manager.save_settings(&back).unwrap();
+        assert!(disk(&manager).executable.is_empty());
+        assert_eq!(Some(manager.settings().unwrap().executable), bundled);
+        let mut unknown = back.clone();
+        unknown.engine_source = "auto".into();
+        assert!(manager
+            .save_settings(&unknown)
+            .unwrap_err()
+            .contains("engine source"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn built_in_without_a_bundled_engine_is_reported() {
         let root = directory();
         let (manager, bundled) = bundled_manager(&root, false);
         assert_eq!(bundled, None);
-        assert!(manager.settings().unwrap().executable.is_empty());
-        let gone = root.join("moved-away").join("edge0-infer");
-        let saved = Settings {
-            executable: gone.to_string_lossy().into_owned(),
-            ..Settings::default()
-        };
-        write_json(&manager.directory.join("settings.json"), &saved).unwrap();
-        let before = settings_on_disk(&manager);
         let loaded = manager.settings().unwrap();
-        assert_eq!(loaded.executable, saved.executable);
-        assert_eq!(settings_on_disk(&manager), before);
-        let message = loaded.validate().unwrap_err();
-        assert!(message.contains("moved or deleted"), "{message}");
+        assert!(loaded.executable.is_empty());
+        let message = manager.resolve(&loaded).unwrap_err();
+        assert!(message.contains("no built-in edge0-infer"), "{message}");
         assert!(
-            message.contains("Settings > Engine > Executable"),
+            message.contains("Custom under Settings > Engine"),
             "{message}"
         );
-        assert!(manager
-            .save_settings(&loaded)
-            .unwrap_err()
-            .contains("edge0-infer executable was not found"));
+        assert!(manager.start(&loaded, "ready").is_err());
         fs::remove_dir_all(&root).unwrap();
     }
     #[test]
@@ -1962,7 +2369,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("Settings > Engine > Executable"),
+            message.contains("Custom under Settings > Engine"),
             "{message}"
         );
         let mut missing = fixture.settings.clone();
@@ -1978,11 +2385,11 @@ mod tests {
         assert!(folder.validate().unwrap_err().contains("was not found at"));
     }
     #[test]
-    fn port_arguments_preserve_explicit_ports_and_default_to_zero() {
+    fn port_arguments_preserve_explicit_ports_and_default_to_18082() {
         let fixture = Fixture::new();
         let automatic = arguments(&fixture.settings, "ready");
         let index = automatic.iter().position(|arg| arg == "--port").unwrap();
-        assert_eq!(automatic[index + 1], "0");
+        assert_eq!(automatic[index + 1], "18082");
         for port in [1, 8000, 65535] {
             let mut settings = fixture.settings.clone();
             settings.port = Some(port);
@@ -2006,10 +2413,75 @@ mod tests {
         let mut legacy = serde_json::to_value(&fixture.settings).unwrap();
         legacy.as_object_mut().unwrap().remove("port");
         let decoded: Settings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(decoded.port, None);
+        assert_eq!(decoded.port, Some(DEFAULT_PORT));
         let mut explicit = fixture.settings.clone();
         explicit.port = Some(12345);
         fixture.manager.save_settings(&explicit).unwrap();
         assert_eq!(fixture.manager.settings().unwrap().port, Some(12345));
+    }
+    #[test]
+    fn without_a_context_setting_defaults_to_512k_and_explicit_none_omits_argument() {
+        let fixture = Fixture::new();
+        let mut legacy = serde_json::to_value(&fixture.settings).unwrap();
+        legacy.as_object_mut().unwrap().remove("context");
+        let decoded: Settings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.context, Some(DEFAULT_CONTEXT));
+        let mut model_default = decoded.clone();
+        model_default.context = None;
+        for delegated in [false, true] {
+            assert!(!arguments_for(&model_default, "model", delegated).contains(&"--context".into()));
+        }
+        fixture.manager.save_settings(&model_default).unwrap();
+        let saved = fixture.manager.settings().unwrap();
+        assert_eq!(saved.context, None);
+        assert!(!arguments(&saved, "model").contains(&"--context".into()));
+    }
+    #[test]
+    fn a_context_setting_is_passed_to_native_and_delegated_models() {
+        let fixture = Fixture::new();
+        let mut settings = fixture.settings.clone();
+        settings.context = Some(16384);
+        fixture.manager.save_settings(&settings).unwrap();
+        let saved = fixture.manager.settings().unwrap();
+        assert_eq!(saved.context, Some(16384));
+        for delegated in [false, true] {
+            let args = arguments_for(&saved, "model", delegated);
+            let index = args.iter().position(|arg| arg == "--context").unwrap();
+            assert_eq!(args[index + 1], "16384");
+            assert_eq!(args.iter().filter(|arg| *arg == "--context").count(), 1);
+        }
+        for invalid in [0, 1000, 2048, 16385] {
+            settings.context = Some(invalid);
+            assert!(fixture
+                .manager
+                .save_settings(&settings)
+                .unwrap_err()
+                .contains("Context length"));
+        }
+        assert_eq!(fixture.manager.settings().unwrap().context, Some(16384));
+        settings.context = Some(200 * 1024);
+        fixture.manager.save_settings(&settings).unwrap();
+    }
+    #[test]
+    fn detach_keeps_service_alive_and_new_manager_reattaches_and_stops() {
+        let fixture = Fixture::new();
+        let started = fixture.manager.start(&fixture.settings, "ready").unwrap();
+        assert!(fixture.manager.status().running);
+        // Simulate app exit with keep_running_in_background=true: detach without killing.
+        fixture.manager.detach();
+        assert!(fixture.manager.record_path().exists());
+        assert!(platform::executable(started.pid).is_some());
+        // A fresh Manager (simulating app relaunch) re-attaches to the same PID and URL.
+        let second = Manager::new(fixture.directory.join("config")).unwrap();
+        let attached = second.attach().unwrap().expect("should attach to live service");
+        assert_eq!(attached.pid, started.pid);
+        assert_eq!(attached.url, started.url);
+        assert_eq!(attached.model, "ready");
+        assert!(second.status().running);
+        // Explicit stop terminates the attached service and removes serve-pid.json.
+        second.stop().unwrap();
+        assert!(!second.status().running);
+        assert!(!second.record_path().exists());
+        assert!(platform::executable(started.pid).is_none());
     }
 }
